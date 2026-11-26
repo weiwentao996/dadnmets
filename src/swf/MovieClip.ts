@@ -15,6 +15,57 @@ import {
 } from './SwfTypes';
 
 const TIMELINE_DEPTH_OFFSET = -16384;
+const CULL_MARGIN = 16;
+const renderMatrixStack: Matrix2D[] = [];
+
+function composeRenderMatrix(
+  depth: number,
+  parent: Matrix2D,
+  local: Matrix2D
+): Matrix2D {
+  let out = renderMatrixStack[depth];
+  if (!out) {
+    out = [1, 0, 0, 1, 0, 0];
+    renderMatrixStack[depth] = out;
+  }
+  out[0] = parent[0] * local[0] + parent[2] * local[1];
+  out[1] = parent[1] * local[0] + parent[3] * local[1];
+  out[2] = parent[0] * local[2] + parent[2] * local[3];
+  out[3] = parent[1] * local[2] + parent[3] * local[3];
+  out[4] = parent[0] * local[4] + parent[2] * local[5] + parent[4];
+  out[5] = parent[1] * local[4] + parent[3] * local[5] + parent[5];
+  return out;
+}
+
+function intersectsStage(
+  m: Matrix2D,
+  xmin: number,
+  ymin: number,
+  xmax: number,
+  ymax: number,
+  stageWidth: number,
+  stageHeight: number
+): boolean {
+  const x1 = m[0] * xmin + m[2] * ymin + m[4];
+  const y1 = m[1] * xmin + m[3] * ymin + m[5];
+  const x2 = m[0] * xmax + m[2] * ymin + m[4];
+  const y2 = m[1] * xmax + m[3] * ymin + m[5];
+  const x3 = m[0] * xmin + m[2] * ymax + m[4];
+  const y3 = m[1] * xmin + m[3] * ymax + m[5];
+  const x4 = m[0] * xmax + m[2] * ymax + m[4];
+  const y4 = m[1] * xmax + m[3] * ymax + m[5];
+
+  const left = Math.min(x1, x2, x3, x4);
+  const right = Math.max(x1, x2, x3, x4);
+  const top = Math.min(y1, y2, y3, y4);
+  const bottom = Math.max(y1, y2, y3, y4);
+  return (
+    right >= -CULL_MARGIN &&
+    left <= stageWidth + CULL_MARGIN &&
+    bottom >= -CULL_MARGIN &&
+    top <= stageHeight + CULL_MARGIN
+  );
+}
 
 export type DisplayChild = MovieClip | ShapeLeaf | ButtonLeaf | EditTextLeaf;
 
@@ -176,6 +227,8 @@ export class MovieClip implements LeafBase {
 
   /** Children indexed by signed AS depth */
   public readonly childrenByDepth = new Map<number, DisplayChild>();
+
+  private sortedChildren: DisplayChild[] | null = null;
 
   constructor(
     public readonly charId: number,
@@ -340,6 +393,26 @@ export class MovieClip implements LeafBase {
   }
 
   // ---- Child Lookup (case-insensitive) ----
+  public getChildrenInDepthOrder(): readonly DisplayChild[] {
+    if (!this.sortedChildren) {
+      this.sortedChildren = Array.from(this.childrenByDepth.values()).sort(
+        (a, b) => a.depth - b.depth
+      );
+    }
+    return this.sortedChildren;
+  }
+
+  private setChildAtDepth(depth: number, child: DisplayChild): void {
+    this.childrenByDepth.set(depth, child);
+    this.sortedChildren = null;
+  }
+
+  private deleteChildAtDepth(depth: number): void {
+    if (this.childrenByDepth.delete(depth)) {
+      this.sortedChildren = null;
+    }
+  }
+
   public getChildByName(nameLower: string): MovieClip | undefined {
     for (const ch of this.childrenByDepth.values()) {
       if (ch.kind === 'mc' && ch.name.toLowerCase() === nameLower) {
@@ -471,11 +544,11 @@ export class MovieClip implements LeafBase {
     }
 
     // Remove timeline-placed children that are no longer present or changed characterId
-    for (const [d, ch] of Array.from(this.childrenByDepth.entries())) {
+    for (const ch of this.getChildrenInDepthOrder()) {
       if (!ch.timelinePlaced) continue;
-      const spec = desired.get(d);
+      const spec = desired.get(ch.depth);
       if (!spec || spec.charId !== ch.charId) {
-        this.removeChildAtDepth(d);
+        this.removeChildAtDepth(ch.depth);
       }
     }
 
@@ -510,7 +583,7 @@ export class MovieClip implements LeafBase {
           false // defer child init until all siblings exist!
         );
         if (ch) {
-          this.childrenByDepth.set(d, ch);
+          this.setChildAtDepth(d, ch);
           if (ch.kind === 'mc') newlyCreatedMcs.push(ch);
         }
       }
@@ -563,7 +636,7 @@ export class MovieClip implements LeafBase {
             false
           );
           if (ch) {
-            this.childrenByDepth.set(d, ch);
+            this.setChildAtDepth(d, ch);
             if (ch.kind === 'mc') newlyCreatedMcs.push(ch);
           }
         }
@@ -615,8 +688,7 @@ export class MovieClip implements LeafBase {
     }
 
     // Snapshot children in ascending depth order
-    const sorted = Array.from(this.childrenByDepth.entries()).sort((a, b) => a[0] - b[0]);
-    for (const [, ch] of sorted) {
+    for (const ch of this.getChildrenInDepthOrder()) {
       if (ch.kind === 'mc') {
         ch.advancePlayheadRecursive();
       } else if (ch.kind === 'button') {
@@ -643,10 +715,26 @@ export class MovieClip implements LeafBase {
       0,
       null,
       false,
-      true
+      false
     );
     if (ch && ch.kind === 'mc') {
-      this.childrenByDepth.set(d, ch);
+      this.setChildAtDepth(d, ch);
+      // Parent setup assigns shirt_type/hat_type/skin_type immediately after
+      // attachMovie. Defer frame-1 scripts until those properties exist.
+      this.rt.queueDynamicCallback(() => {
+        if (!ch.removed && ch.currentFrame === 0) {
+          const exportKey = String(exportName).toLowerCase();
+          if (
+            exportKey === 'kid' ||
+            exportKey === 'boss1' ||
+            exportKey === 'sunchips' ||
+            exportKey === 'dude'
+          ) {
+            ch.props.set('root', true);
+          }
+          ch.initFirstFrame();
+        }
+      });
       return ch;
     }
     return undefined;
@@ -660,20 +748,20 @@ export class MovieClip implements LeafBase {
     if (newDepth === this.depth) return;
 
     const other = parent.childrenByDepth.get(newDepth);
-    parent.childrenByDepth.delete(this.depth);
+    parent.deleteChildAtDepth(this.depth);
     if (other) {
       other.depth = this.depth;
-      parent.childrenByDepth.set(this.depth, other);
+      parent.setChildAtDepth(this.depth, other);
     }
     this.depth = newDepth;
     this.timelinePlaced = false;
-    parent.childrenByDepth.set(newDepth, this);
+    parent.setChildAtDepth(newDepth, this);
   }
 
   public removeChildAtDepth(depth: number): void {
     const ch = this.childrenByDepth.get(depth);
     if (!ch) return;
-    this.childrenByDepth.delete(depth);
+    this.deleteChildAtDepth(depth);
     if (ch.kind === 'mc') {
       ch.markRemovedRecursive();
     }
@@ -687,7 +775,13 @@ export class MovieClip implements LeafBase {
   }
 
   // ---- Canvas 2D Rendering & Vector Masking ----
-  public render(ctx: CanvasRenderingContext2D, parentCx: CxForm, assets: SwfAssets): void {
+  public render(
+    ctx: CanvasRenderingContext2D,
+    parentCx: CxForm,
+    assets: SwfAssets,
+    parentWorld: Matrix2D = IDENTITY_MATRIX,
+    renderDepth = 0
+  ): void {
     if (!this._visible || this.removed) return;
 
     let myCx = concatCxForm(parentCx, this.cxform);
@@ -709,14 +803,14 @@ export class MovieClip implements LeafBase {
     if (myCx[3] + myCx[7] <= 0) return;
 
     const m = this.matrix;
+    const world = composeRenderMatrix(renderDepth, parentWorld, m);
     ctx.save();
     ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
 
-    const sorted = Array.from(this.childrenByDepth.entries()).sort((a, b) => a[0] - b[0]);
     let activeClipEndDepth: number | null = null;
 
-    for (const [d, ch] of sorted) {
-      if (activeClipEndDepth !== null && d > activeClipEndDepth) {
+    for (const ch of this.getChildrenInDepthOrder()) {
+      if (activeClipEndDepth !== null && ch.depth > activeClipEndDepth) {
         ctx.restore();
         activeClipEndDepth = null;
       }
@@ -732,7 +826,7 @@ export class MovieClip implements LeafBase {
         continue;
       }
 
-      renderDisplayChild(ctx, ch, myCx, assets);
+      renderDisplayChild(ctx, ch, myCx, assets, world, renderDepth + 1);
     }
 
     if (activeClipEndDepth !== null) {
@@ -746,10 +840,12 @@ function renderDisplayChild(
   ctx: CanvasRenderingContext2D,
   ch: DisplayChild,
   parentCx: CxForm,
-  assets: SwfAssets
+  assets: SwfAssets,
+  parentWorld: Matrix2D,
+  renderDepth: number
 ): void {
   if (ch.kind === 'mc') {
-    ch.render(ctx, parentCx, assets);
+    ch.render(ctx, parentCx, assets, parentWorld, renderDepth);
     return;
   }
 
@@ -763,6 +859,20 @@ function renderDisplayChild(
     if (alpha <= 0.002) return;
 
     const [w, h, dx, dy] = meta;
+    const world = composeRenderMatrix(renderDepth, parentWorld, ch.matrix);
+    if (
+      !intersectsStage(
+        world,
+        dx,
+        dy,
+        dx + w,
+        dy + h,
+        assets.scene.stageWidth,
+        assets.scene.stageHeight
+      )
+    ) {
+      return;
+    }
     const m = ch.matrix;
     ctx.save();
     ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
@@ -780,11 +890,12 @@ function renderDisplayChild(
 
   if (ch.kind === 'button') {
     const cx = concatCxForm(parentCx, ch.cxform);
+    const world = composeRenderMatrix(renderDepth, parentWorld, ch.matrix);
     const m = ch.matrix;
     ctx.save();
     ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
     for (const sub of ch.getActiveChildren()) {
-      renderDisplayChild(ctx, sub, cx, assets);
+      renderDisplayChild(ctx, sub, cx, assets, world, renderDepth + 1);
     }
     ctx.restore();
     return;
@@ -802,6 +913,20 @@ function renderDisplayChild(
 
     const m = ch.matrix;
     const [xmin, ymin, xmax] = ch.data.bounds;
+    const world = composeRenderMatrix(renderDepth, parentWorld, m);
+    if (
+      !intersectsStage(
+        world,
+        xmin,
+        ymin,
+        xmax,
+        ch.data.bounds[3],
+        assets.scene.stageWidth,
+        assets.scene.stageHeight
+      )
+    ) {
+      return;
+    }
     ctx.save();
     ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
     ctx.globalAlpha = alpha;
@@ -880,8 +1005,7 @@ export function hitTestButtonsRecursive(
 ): void {
   if (!mc._visible || mc.removed) return;
   const myWorld = multiplyMatrix(worldMat, mc.matrix);
-  const sorted = Array.from(mc.childrenByDepth.entries()).sort((a, b) => a[0] - b[0]);
-  for (const [, ch] of sorted) {
+  for (const ch of mc.getChildrenInDepthOrder()) {
     if (ch.clipDepth !== 0) continue;
     if (ch.kind === 'mc') {
       hitTestButtonsRecursive(ch, myWorld, stageX, stageY, found);

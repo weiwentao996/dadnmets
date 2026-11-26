@@ -75,8 +75,23 @@ for el in tags_el:
 shapes_meta = {}   # str(cid) -> [w, h, drawX, drawY]
 shapes_bundle = {} # str(cid) -> svg_str
 
+def normalize_stroke_widths(raw):
+    def fix_tag(match):
+        tag = match.group(0)
+        original = re.search(r'ffdec:original-stroke-width="([0-9.]+)"', tag)
+        if original:
+            tag = re.sub(
+                r'(?<=\s)stroke-width="[0-9.]+"',
+                f'stroke-width="{original.group(1)}"',
+                tag,
+            )
+        return tag
+
+    return re.sub(r"<path\b[^>]*>", fix_tag, raw)
+
 def process_svg(cid, svg_path, is_morph=False):
     raw = open(svg_path, "r", encoding="utf-8").read()
+    raw = normalize_stroke_widths(raw)
     if is_morph:
         # Remove SMIL <animate .../> tags so static start state renders cleanly
         raw = re.sub(r"<animate\b[^>]*/?>", "", raw)
@@ -263,7 +278,7 @@ for el in tags_el:
 root_tl = parse_timeline(0, tags_el)
 
 sounds_map = {}
-for f in os.listdir("ts-port/public/assets/swf_sounds"):
+for f in os.listdir("dadnmets/public/assets/swf_sounds"):
     sid = os.path.splitext(f)[0]
     sounds_map[sid] = f"./assets/swf_sounds/{f}"
 
@@ -346,7 +361,7 @@ for _cid_s, _svg in list(shapes_bundle.items()):
 
 print(f"Smart HiDPI SVG memory footprint: {_total_px * 4 / 1024 / 1024:.1f} MB")
 
-os.makedirs("ts-port/public/assets", exist_ok=True)
+os.makedirs("dadnmets/public/assets", exist_ok=True)
 scene_data = {
     "stageWidth": 640,
     "stageHeight": 480,
@@ -361,14 +376,14 @@ scene_data = {
     "root": root_tl,
 }
 
-with open("ts-port/public/assets/swfScene.json", "w", encoding="utf-8") as f:
+with open("dadnmets/public/assets/swfScene.json", "w", encoding="utf-8") as f:
     json.dump(scene_data, f, separators=(",", ":"))
 
-with open("ts-port/public/assets/shapesBundle.json", "w", encoding="utf-8") as f:
+with open("dadnmets/public/assets/shapesBundle.json", "w", encoding="utf-8") as f:
     json.dump(shapes_bundle, f, separators=(",", ":"))
 
 with open("/tmp/script_registry.json", "w", encoding="utf-8") as f:
     json.dump(script_registry, f)
 
-print(f"Wrote swfScene.json ({os.path.getsize('ts-port/public/assets/swfScene.json')/1024:.1f} KB) and shapesBundle.json ({os.path.getsize('ts-port/public/assets/shapesBundle.json')/1024/1024:.2f} MB)")
+print(f"Wrote swfScene.json ({os.path.getsize('dadnmets/public/assets/swfScene.json')/1024:.1f} KB) and shapesBundle.json ({os.path.getsize('dadnmets/public/assets/shapesBundle.json')/1024/1024:.2f} MB)")
 print(f"Sprites: {len(sprites)}, Buttons: {len(buttons)}, EditTexts: {len(edit_texts)}, Exports: {len(exports)}, Sounds: {len(sounds_map)}")

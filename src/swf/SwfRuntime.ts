@@ -11,8 +11,6 @@ import {
 import { AsSoundObject, SwfAssets } from './SwfAssets';
 import { CxForm, IDENTITY_CXFORM, IDENTITY_MATRIX, Matrix2D } from './SwfTypes';
 
-export type ControlScheme = 'classic' | 'wasd';
-
 class AsObject {
   public readonly props = new Map<string, any>();
 }
@@ -52,7 +50,6 @@ class AsColorObject {
 export class SwfRuntime {
   public readonly assets = new SwfAssets();
   public root!: MovieClip;
-  public scheme: ControlScheme = 'classic';
   public paused = false;
 
   private readonly canvas: HTMLCanvasElement;
@@ -67,6 +64,7 @@ export class SwfRuntime {
   private rafId = 0;
   private lastTime = 0;
   private accumulator = 0;
+  private needsRender = true;
   private readonly gatling: GatlingWeapon;
 
   public readonly Math = {
@@ -87,22 +85,12 @@ export class SwfRuntime {
   public readonly Key = {
     isdown: (keyCode: any): boolean => {
       const code = this.num(keyCode) | 0;
-      if (this.scheme === 'classic') {
-        if (code === 37) return this.pressedCodes.has('ArrowLeft');
-        if (code === 38) return this.pressedCodes.has('ArrowUp');
-        if (code === 39) return this.pressedCodes.has('ArrowRight');
-        if (code === 40) return this.pressedCodes.has('ArrowDown');
-        if (code === 65) return this.pressedCodes.has('KeyA') || this.pressedCodes.has('KeyJ');
-        if (code === 83) return this.pressedCodes.has('KeyS') || this.pressedCodes.has('KeyK');
-      } else {
-        // Modern WASD + J/K remap (aligned with 狂扁小朋友[改键版].swf)
-        if (code === 37) return this.pressedCodes.has('KeyA') || this.pressedCodes.has('ArrowLeft');
-        if (code === 38) return this.pressedCodes.has('KeyW') || this.pressedCodes.has('ArrowUp');
-        if (code === 39) return this.pressedCodes.has('KeyD') || this.pressedCodes.has('ArrowRight');
-        if (code === 40) return this.pressedCodes.has('KeyS') || this.pressedCodes.has('ArrowDown');
-        if (code === 65) return this.pressedCodes.has('KeyJ');
-        if (code === 83) return this.pressedCodes.has('KeyK');
-      }
+      if (code === 37) return this.pressedCodes.has('ArrowLeft');
+      if (code === 38) return this.pressedCodes.has('ArrowUp');
+      if (code === 39) return this.pressedCodes.has('ArrowRight');
+      if (code === 40) return this.pressedCodes.has('ArrowDown');
+      if (code === 65) return this.pressedCodes.has('KeyA');
+      if (code === 83) return this.pressedCodes.has('KeyS');
       if (code === 81) return this.pressedCodes.has('KeyQ');
       if (code === 32) return this.pressedCodes.has('Space');
       return false;
@@ -111,7 +99,10 @@ export class SwfRuntime {
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', {
+      alpha: false,
+      desynchronized: true,
+    });
     if (!ctx) throw new Error('Failed to get 2D context');
     this.ctx = ctx;
     this.setupHiDpiCanvas();
@@ -121,12 +112,16 @@ export class SwfRuntime {
 
   private setupHiDpiCanvas(): void {
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    // Stage is 640x480 displayed at 800x600 CSS px (1.25x) * Retina DPR (2x) = 2.5x (1600x1200)
-    this.renderScale = Math.min(2.5, Math.max(1.25, 1.25 * dpr));
+    const isDesktop =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).has('desktop');
+    // The SWF runs at 30Hz; avoid paying for a Retina-sized buffer that cannot
+    // reveal any additional animation detail.
+    this.renderScale = Math.min(isDesktop ? 1.5 : 2, Math.max(1.25, 1.25 * dpr));
     this.canvas.width = Math.round(640 * this.renderScale);
     this.canvas.height = Math.round(480 * this.renderScale);
     this.ctx.imageSmoothingEnabled = true;
-    this.ctx.imageSmoothingQuality = 'high';
+    this.ctx.imageSmoothingQuality = isDesktop ? 'medium' : 'high';
   }
 
   public async start(): Promise<void> {
@@ -140,15 +135,22 @@ export class SwfRuntime {
       const dt = Math.min(0.1, (now - this.lastTime) / 1000);
       this.lastTime = now;
 
+      let stepped = false;
       if (!this.paused) {
         this.accumulator += dt;
         while (this.accumulator >= fixedDt) {
           this.stepTick();
           this.accumulator -= fixedDt;
+          stepped = true;
         }
       }
 
-      this.renderFrame();
+      // The source movie is 30fps. Redrawing on every 60/120/144Hz rAF only
+      // repeats identical pixels and is the dominant cost on high-refresh PCs.
+      if (stepped || this.needsRender) {
+        this.needsRender = false;
+        this.renderFrame();
+      }
       this.rafId = requestAnimationFrame(loop);
     };
     this.rafId = requestAnimationFrame(loop);
@@ -160,6 +162,7 @@ export class SwfRuntime {
     this.gatling.reset();
     this.actionQueue = [];
     this.hoveredButton = null;
+    this.needsRender = true;
     this.root = new MovieClip(
       0,
       0,
@@ -183,12 +186,6 @@ export class SwfRuntime {
       this.root.gotoAndStop('level1');
       this.flushActions();
     }
-  }
-
-  public toggleScheme(): ControlScheme {
-    this.scheme = this.scheme === 'classic' ? 'wasd' : 'classic';
-    this.pressedCodes.clear();
-    return this.scheme;
   }
 
   private stepTick(): void {
@@ -259,7 +256,7 @@ export class SwfRuntime {
     this.ctx.fillStyle = '#facc15';
     this.ctx.font = '900 32px sans-serif';
     this.ctx.textAlign = 'center';
-    this.ctx.fillText('狂扁小朋友 · 1:1 原版引擎加载中', 320, 210);
+    this.ctx.fillText('狂扁小朋友 · 原生动画引擎加载中', 320, 210);
     this.ctx.fillStyle = '#27273a';
     this.ctx.fillRect(170, 240, 300, 14);
     this.ctx.fillStyle = '#a855f7';
@@ -342,6 +339,7 @@ export class SwfRuntime {
       }
       if (e.code === 'KeyP' || e.code === 'Escape') {
         this.paused = !this.paused;
+        this.needsRender = true;
         return;
       }
       this.pressedCodes.add(e.code);
@@ -382,6 +380,7 @@ export class SwfRuntime {
           this.runButtonActions(topBtn, 'rollover');
         }
         this.flushActions();
+        this.needsRender = true;
       }
     });
 
@@ -396,6 +395,7 @@ export class SwfRuntime {
         topBtn.pressed = true;
         this.runButtonActions(topBtn, 'press');
         this.flushActions();
+        this.needsRender = true;
       }
     });
 
@@ -404,6 +404,7 @@ export class SwfRuntime {
         this.hoveredButton.pressed = false;
         this.runButtonActions(this.hoveredButton, 'release');
         this.flushActions();
+        this.needsRender = true;
       }
     });
   }

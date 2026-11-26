@@ -1,15 +1,24 @@
 {
-  "name": "retro-brawler-ts",
+  "name": "dadnmets",
   "version": "0.1.0",
+  "description": "Dad N Me TS: a TypeScript-native Canvas brawler with Electron desktop support",
+  "author": "Wei wentao",
   "private": true,
   "type": "module",
+  "main": "desktop/main.cjs",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "desktop:dev": "node scripts/start-desktop.mjs",
+    "desktop:start": "node scripts/launch-desktop.mjs",
+    "desktop:pack": "npm run build && node scripts/package-desktop.mjs",
+    "desktop:build": "npm run desktop:pack"
   },
   "devDependencies": {
+    "@electron/packager": "^20.3.0",
+    "electron": "^45.5.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.0"
   }

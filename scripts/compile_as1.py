@@ -630,8 +630,8 @@ for sid, kind, path, src in registry:
         errors.append((sid, path, str(e)))
 
 out_lines.append("};")
-os.makedirs("ts-port/src/swf", exist_ok=True)
-with open("ts-port/src/swf/compiledScripts.ts", "w", encoding="utf-8") as f:
+os.makedirs("dadnmets/src/swf", exist_ok=True)
+with open("dadnmets/src/swf/compiledScripts.ts", "w", encoding="utf-8") as f:
     f.write("\n".join(out_lines) + "\n")
 
 print(f"Compiled {len(registry) - len(errors)}/{len(registry)} scripts to compiledScripts.ts. Errors: {len(errors)}")

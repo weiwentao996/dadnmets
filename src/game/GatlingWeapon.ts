@@ -50,6 +50,14 @@ interface HitTarget {
   distance: number;
 }
 
+interface WeaponPose {
+  x: number;
+  y: number;
+  facing: 1 | -1;
+  rotation: number;
+  scale: number;
+}
+
 /**
  * A TypeScript gameplay overlay that gives the original SWF character a
  * gatling gun without modifying the generated ActionScript.
@@ -194,6 +202,34 @@ export class GatlingWeapon {
 
   private getFacing(player: MovieClip): 1 | -1 {
     return this.rt.num(this.rt.get(player, '_xscale')) < 0 ? -1 : 1;
+  }
+
+  private drawWeapon(
+    ctx: CanvasRenderingContext2D,
+    player: MovieClip
+  ): void {
+    const facing = this.getFacing(player);
+    const pose: WeaponPose = {
+      x: this.rt.num(this.rt.get(player, '_x')),
+      y: this.rt.num(this.rt.get(player, '_y')) - 61,
+      facing,
+      rotation: this.gunTilt,
+      scale: 1.08,
+    };
+    this.drawWeaponHardware(ctx, pose);
+    this.drawWeaponForeground(ctx, pose);
+  }
+
+  private transformWeapon(
+    ctx: CanvasRenderingContext2D,
+    pose: WeaponPose
+  ): void {
+    ctx.translate(pose.x, pose.y);
+    ctx.scale(pose.facing * pose.scale, pose.scale);
+    ctx.rotate(pose.rotation);
+    ctx.translate(-this.recoil * 4, 0);
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
   }
 
   private fire(scene: GameScene, facing: 1 | -1, sweep: number): void {
@@ -354,10 +390,19 @@ export class GatlingWeapon {
 
   private applyEnemyHit(scene: GameScene, kid: MovieClip, bullet: Bullet): void {
     this.rt.call(scene.game, 'f_damage', [kid, bullet.damage]);
-    this.rt.callProp(kid, 'gotoandstop', ['hit1']);
-    const body = this.rt.get(kid, 'body');
-    if (body instanceof MovieClip) {
-      this.rt.callProp(body, 'gotoandplay', [1]);
+    const health = this.rt.num(this.rt.get(kid, 'health'));
+    if (health <= 0) {
+      // The regular hit pose is a stopped frame. A lethal shot must enter the
+      // knockdown clip so the body's death frames can set alive=false and
+      // report the kill through f_kiddie.
+      this.rt.set(kid, 'nohit', true);
+      this.rt.callProp(kid, 'gotoandstop', ['hitground1']);
+    } else {
+      this.rt.callProp(kid, 'gotoandstop', ['hit1']);
+      const body = this.rt.get(kid, 'body');
+      if (body instanceof MovieClip) {
+        this.rt.callProp(body, 'gotoandplay', [1]);
+      }
     }
 
     const impactX = this.rt.num(this.rt.get(kid, '_x'));
@@ -523,20 +568,12 @@ export class GatlingWeapon {
     this.particles.push(particle);
   }
 
-  private drawWeapon(ctx: CanvasRenderingContext2D, player: MovieClip): void {
-    const x = this.rt.num(this.rt.get(player, '_x'));
-    const y = this.rt.num(this.rt.get(player, '_y')) - 61;
-    const facing = this.getFacing(player);
-    const recoilX = -this.recoil * 4;
-    const flashStrength = Math.min(1, this.muzzleFlash / 4);
-
+  private drawWeaponHardware(
+    ctx: CanvasRenderingContext2D,
+    pose: WeaponPose
+  ): void {
     ctx.save();
-    ctx.translate(x, y);
-    ctx.scale(facing * 1.08, 1.08);
-    ctx.rotate(this.gunTilt);
-    ctx.translate(recoilX, 0);
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
+    this.transformWeapon(ctx, pose);
 
     // Shoulder harness keeps the oversized cannon physically tied to the kid.
     ctx.strokeStyle = '#130d18';
@@ -697,23 +734,46 @@ export class GatlingWeapon {
     ctx.ellipse(94, 0, 2.4, 6.6, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Front grip and the second forearm reaching down the barrel.
+    ctx.restore();
+  }
+
+  private drawWeaponForeground(
+    ctx: CanvasRenderingContext2D,
+    pose: WeaponPose
+  ): void {
+    const flashStrength = Math.min(1, this.muzzleFlash / 4);
+    ctx.save();
+    this.transformWeapon(ctx, pose);
+
+    // Front grip and both forearms connect the weapon back into the torso.
     ctx.fillStyle = '#4d5752';
     ctx.beginPath();
     ctx.roundRect(30, 11, 7, 18, 3);
     ctx.fill();
     ctx.stroke();
+
     ctx.fillStyle = '#6b3cc2';
+    ctx.strokeStyle = '#160d25';
+    ctx.lineWidth = 2.4;
     ctx.beginPath();
-    ctx.moveTo(9, 18);
-    ctx.quadraticCurveTo(27, 6, 41, 15);
-    ctx.lineTo(35, 23);
-    ctx.quadraticCurveTo(22, 18, 13, 25);
+    ctx.moveTo(-5, 24);
+    ctx.quadraticCurveTo(1, 16, 12, 5);
+    ctx.lineTo(20, 10);
+    ctx.quadraticCurveTo(8, 20, 5, 29);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
 
-    // Pale hands overlap the receiver and belt.
+    ctx.beginPath();
+    ctx.moveTo(8, 19);
+    ctx.quadraticCurveTo(23, 8, 40, 14);
+    ctx.lineTo(36, 23);
+    ctx.quadraticCurveTo(22, 19, 14, 25);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Pale hands overlap the receiver and front grip.
     ctx.fillStyle = '#f1edf7';
     ctx.strokeStyle = '#241c2f';
     ctx.lineWidth = 2;
@@ -722,7 +782,7 @@ export class GatlingWeapon {
     ctx.fill();
     ctx.stroke();
     ctx.beginPath();
-    ctx.ellipse(9, 10, 5, 4.1, 0.2, 0, Math.PI * 2);
+    ctx.ellipse(10, 8, 5, 4.1, 0.2, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
 

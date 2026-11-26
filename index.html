@@ -3,111 +3,545 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>狂扁小朋友 · Dad 'n Me (1:1 TypeScript Port)</title>
+    <title>Dad N Me · 狂扁小朋友</title>
     <style>
+      :root {
+        --ink: #f4edda;
+        --muted: #a9a391;
+        --gold: #d7af4f;
+        --gold-bright: #ffe08a;
+        --gold-dark: #73551e;
+        --panel: #17161a;
+        --panel-deep: #0d0c0f;
+        --line: #3b352b;
+        --danger: #c9362d;
+      }
+
       * {
         box-sizing: border-box;
         margin: 0;
         padding: 0;
       }
+
+      html,
       body {
-        background: #121218;
-        color: #f0f0f5;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        min-height: 100vh;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+      }
+
+      body {
+        background: #08070a;
+        color: var(--ink);
+        font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+        user-select: none;
+      }
+
+      body.is-desktop {
+        padding-top: 0;
+      }
+
+      .app-shell {
+        position: relative;
+        display: flex;
+        width: 100%;
+        height: 100vh;
+        min-width: 0;
+        overflow: hidden;
+        background: #08070a;
+      }
+
+      body.is-desktop .app-shell {
+        height: 100vh;
+      }
+
+      .game-pane {
+        position: relative;
+        display: flex;
+        flex: 1;
+        align-items: center;
+        justify-content: center;
+        min-width: 0;
+        padding: 0;
+        overflow: hidden;
+        background: #000;
+      }
+
+      .game-drag-strip {
+        display: none;
+        position: absolute;
+        inset: 0 0 auto;
+        z-index: 5;
+        height: 8px;
+        -webkit-app-region: drag;
+      }
+
+      body.is-desktop .game-drag-strip {
+        display: block;
+      }
+
+      .game-pane::after {
+        display: none;
+      }
+
+      .stage-wrap {
+        position: relative;
+        flex: 1;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        border: 0;
+        background: #000;
+        box-shadow: none;
+        line-height: 0;
+      }
+
+      .stage-wrap::before,
+      .stage-wrap::after {
+        display: none;
+      }
+
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        image-rendering: auto;
+      }
+
+      .sidebar {
+        position: relative;
+        display: flex;
+        flex: 0 0 17.95%;
+        flex-direction: column;
+        gap: 11px;
+        width: 17.95%;
+        min-width: 0;
+        height: 100%;
+        padding: 14px 13px 11px;
+        overflow: auto;
+        background: #15171b;
+        border: 0;
+        box-shadow: none;
+        transition:
+          flex-basis 160ms ease,
+          width 160ms ease,
+          padding 160ms ease,
+          opacity 120ms ease;
+      }
+
+      .app-shell.sidebar-collapsed .sidebar {
+        flex-basis: 0;
+        width: 0;
+        padding-inline: 0;
+        opacity: 0;
+        pointer-events: none;
+      }
+
+      .sidebar-toggle {
+        position: absolute;
+        top: 50%;
+        right: calc(17.95% - 9px);
+        z-index: 25;
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 12px;
-        user-select: none;
+        gap: 5px;
+        width: 20px;
+        height: 62px;
+        padding: 0;
+        border: 0;
+        border-radius: 8px 0 0 8px;
+        background: #24272d;
+        color: #c9cdd3;
+        box-shadow: -3px 0 10px rgba(0, 0, 0, 0.22);
+        cursor: pointer;
+        transform: translateY(-50%);
+        transition:
+          right 160ms ease,
+          width 160ms ease,
+          height 160ms ease,
+          background 120ms ease;
+        -webkit-app-region: no-drag;
       }
-      .shell {
+
+      .sidebar-toggle:hover {
+        background: #343841;
+        color: #fff;
+      }
+
+      .sidebar-toggle-arrow {
+        font: 700 16px/1 "Segoe UI", sans-serif;
+      }
+
+      .sidebar-toggle-label {
+        color: #858b94;
+        font-size: 9px;
+        line-height: 1;
+        writing-mode: vertical-rl;
+        letter-spacing: 0.08em;
+      }
+
+      .app-shell.sidebar-collapsed .sidebar-toggle {
+        right: 5px;
+        width: 27px;
+        height: 76px;
+        border-radius: 7px;
+        background: #2b2f36;
+      }
+
+      .sidebar::before {
+        display: none;
+      }
+
+      .sidebar > * {
+        position: relative;
+        z-index: 1;
+      }
+
+      .brand-panel {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 13px;
+        min-height: auto;
+        padding: 4px 2px 12px;
+        background: transparent;
+        border: 0;
+        box-shadow: none;
+        clip-path: none;
+        -webkit-app-region: drag;
+      }
+
+      .brand-panel::after {
+        display: none;
+      }
+
+      .brand-emblem {
+        display: none;
+      }
+
+      .brand-emblem span {
+        transform: rotate(-45deg);
+      }
+
+      .brand-copy {
+        min-width: 0;
+      }
+
+      .brand-eyebrow {
+        color: #f3cd72;
+        font-size: 9px;
+        font-weight: 900;
+        letter-spacing: 0.24em;
+      }
+
+      .brand-title {
+        margin: 3px 0;
+        color: #f0f1f3;
+        font: 800 19px/1.15 "Microsoft YaHei UI", sans-serif;
+        letter-spacing: 0.02em;
+        text-shadow: none;
+      }
+
+      .brand-subtitle {
+        color: #858b95;
+        font-size: 9px;
+        letter-spacing: 0.13em;
+        white-space: nowrap;
+      }
+
+      .status-row {
+        display: flex;
+        gap: 7px;
+        align-items: center;
+      }
+
+      .status-pill,
+      .mode-status {
+        display: inline-flex;
+        align-items: center;
+        height: 23px;
+        padding: 0 9px;
+        border: 0;
+        background: #20232a;
+        color: #aeb4bd;
+        font: 800 9px/1 ui-monospace, Consolas, monospace;
+        letter-spacing: 0.08em;
+      }
+
+      .status-pill i {
+        width: 6px;
+        height: 6px;
+        margin-right: 6px;
+        border-radius: 50%;
+        background: #6fcf78;
+        box-shadow: 0 0 7px #47b753;
+      }
+
+      .mode-status {
+        margin-left: auto;
+        color: #d3d7dc;
+      }
+
+      .panel {
+        position: relative;
+        padding: 11px;
+        background: #1c1f24;
+        border: 0;
+        border-radius: 4px;
+        box-shadow: none;
+      }
+
+      .panel::before {
+        display: none;
+      }
+
+      .panel-title {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        margin-bottom: 8px;
+        padding-bottom: 8px;
+        border: 0;
+      }
+
+      .panel-title strong {
+        color: #e1e4e8;
+        font-size: 12px;
+        letter-spacing: 0.12em;
+      }
+
+      .panel-title small {
+        color: #696f78;
+        font: 800 8px/1 ui-monospace, Consolas, monospace;
+        letter-spacing: 0.14em;
+      }
+
+      .controls-hint {
         display: flex;
         flex-direction: column;
-        align-items: center;
-        gap: 10px;
+        color: #b8bdc5;
+        font-size: 11px;
       }
-      .stage-wrap {
-        position: relative;
-        border: 3px solid #2e2e3e;
-        border-radius: 8px;
-        overflow: hidden;
-        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
-        background: #000;
-      }
-      canvas {
-        display: block;
-        width: 800px;
-        height: 600px;
-        image-rendering: auto;
-      }
-      .toolbar {
-        width: 800px;
+
+      .controls-hint > span {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
-        background: #1b1b26;
-        border: 1px solid #2e2e3e;
-        border-radius: 8px;
-        padding: 8px 14px;
-        font-size: 12px;
+        gap: 12px;
+        min-height: 28px;
+        padding: 4px 6px;
+        border: 0;
+        border-radius: 3px;
       }
-      .controls-hint {
-        color: #b7b7cc;
-        display: flex;
-        flex-wrap: wrap;
-        gap: 10px;
+
+      .controls-hint > span:nth-child(odd) {
+        background: rgba(255, 255, 255, 0.025);
       }
+
       .controls-hint kbd {
-        background: #2b2b3d;
-        border: 1px solid #44445e;
-        border-radius: 4px;
-        padding: 1px 5px;
-        color: #fff;
-        font-family: ui-monospace, monospace;
-        font-size: 11px;
+        display: inline-block;
+        flex: none;
+        min-width: 24px;
+        margin-left: 3px;
+        padding: 3px 6px;
+        border: 0;
+        border-radius: 3px;
+        background: #292d34;
+        box-shadow: none;
+        color: #f2f3f5;
+        font: 800 9px/1 ui-monospace, Consolas, monospace;
+        text-align: center;
       }
-      .actions {
+
+      .weapon-feature {
         display: flex;
-        gap: 6px;
-        flex-shrink: 0;
+        align-items: center;
+        gap: 11px;
       }
-      button {
-        background: #2e2e44;
-        color: #f0f0f5;
-        border: 1px solid #474766;
-        border-radius: 5px;
-        padding: 5px 9px;
+
+      .weapon-glyph {
+        display: grid;
+        flex: 0 0 44px;
+        place-items: center;
+        width: 44px;
+        height: 44px;
+        border: 0;
+        background: #292d34;
+        color: #e5e7eb;
+        font: 800 24px/1 "Microsoft YaHei UI", sans-serif;
+        text-shadow: none;
+      }
+
+      .weapon-feature strong {
+        display: block;
+        margin-bottom: 3px;
+        color: #e1e4e8;
         font-size: 12px;
+      }
+
+      .weapon-feature p {
+        color: #938c7c;
+        font-size: 9px;
+        line-height: 1.5;
+      }
+
+      .tip-card {
+        margin-top: 9px;
+        padding: 2px 3px;
+        border: 0;
+        background: transparent;
+        color: #898f98;
+        font-size: 9px;
+        line-height: 1.55;
+      }
+
+      .actions-panel {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 7px;
+        margin-top: auto;
+      }
+
+      .actions-panel button {
+        min-height: 34px;
+        padding: 7px 8px;
+        border: 0;
+        border-radius: 3px;
+        background: #272b32;
+        color: #d9dde2;
+        font: 800 10px/1.25 "Microsoft YaHei UI", sans-serif;
         cursor: pointer;
-        white-space: nowrap;
       }
-      button:hover {
-        background: #3d3d5c;
+
+      .actions-panel button:hover {
+        color: #fff;
+        background: #343942;
       }
-      button.active {
-        background: #d94646;
-        border-color: #f26d6d;
+
+      .actions-panel button:active {
+        transform: translateY(1px);
+      }
+
+      .actions-panel button.primary {
+        grid-column: 1 / -1;
+        min-height: 40px;
+        background: #67302e;
+        color: #fff2ed;
+        font-size: 12px;
+        letter-spacing: 0.08em;
+        box-shadow: none;
+      }
+
+      .actions-panel button.active {
+        background: #7c3733;
+        color: #fff2e7;
+      }
+
+      .sidebar-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding-top: 2px;
+        color: #615a4e;
+        font: 800 8px/1 ui-monospace, Consolas, monospace;
+        letter-spacing: 0.08em;
+      }
+
+      .sidebar-footer b {
+        color: #777e88;
+      }
+
+      @media (max-width: 1180px) {
+        .sidebar {
+          flex-basis: 17.95%;
+          width: 17.95%;
+        }
+
+        .brand-title {
+          font-size: 21px;
+        }
+      }
+
+      @media (max-width: 980px) {
+        .sidebar {
+          padding-inline: 9px;
+        }
+
+        .brand-emblem {
+          display: none;
+        }
       }
     </style>
   </head>
   <body>
-    <div class="shell">
-      <div class="stage-wrap">
-        <canvas id="game-canvas" width="640" height="480"></canvas>
-      </div>
-      <div class="toolbar">
-        <div id="controls-hint" class="controls-hint"></div>
-        <div class="actions">
-          <button id="btn-skip" title="跳过片头动画直接进公园开局">直达开局</button>
-          <button id="btn-scheme">键位: 原版(方向+A/S)</button>
-          <button id="btn-mute">音效: 开</button>
-          <button id="btn-restart">重开</button>
+    <div class="app-shell">
+      <main id="game-pane" class="game-pane">
+        <div class="game-drag-strip"></div>
+        <div class="stage-wrap">
+          <canvas id="game-canvas" width="640" height="480"></canvas>
         </div>
-      </div>
+      </main>
+
+      <aside class="sidebar">
+        <section id="sidebar-drag" class="brand-panel">
+          <div class="brand-emblem"><span>D</span></div>
+          <div class="brand-copy">
+            <div class="brand-eyebrow">DAD N ME</div>
+            <h1 class="brand-title">狂扁小朋友</h1>
+            <div class="brand-subtitle">TYPESCRIPT NATIVE EDITION</div>
+          </div>
+        </section>
+
+        <div class="status-row">
+          <span class="status-pill"><i></i>READY</span>
+          <span id="mode-status" class="mode-status">WEB MODE</span>
+        </div>
+
+        <section class="panel">
+          <div class="panel-title">
+            <strong>操作指令</strong>
+            <small>CONTROL / KEY</small>
+          </div>
+          <div id="controls-hint" class="controls-hint"></div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-title">
+            <strong>重火力</strong>
+            <small>GATLING SYSTEM</small>
+          </div>
+          <div class="weapon-feature">
+            <div class="weapon-glyph">G</div>
+            <div>
+              <strong>重型转轮机枪</strong>
+              <p>按 G 装备或收起，按住空格持续扫射。</p>
+            </div>
+          </div>
+          <div class="tip-card">
+            子弹可引爆煤气罐、割草机，也可击飞垃圾桶等拳头可处理的目标。
+          </div>
+        </section>
+
+        <section class="actions-panel">
+          <button id="btn-skip" class="primary" type="button" title="跳过片头动画直接进公园开局">直达开局</button>
+          <button id="btn-mute" type="button">音效: 开</button>
+          <button id="btn-restart" type="button">重新开始</button>
+        </section>
+
+        <footer class="sidebar-footer">
+          <span>DESKTOP CLIENT</span>
+          <b>F11 FIT WINDOW · F12 DEVTOOLS</b>
+        </footer>
+      </aside>
+
+      <button id="sidebar-toggle" class="sidebar-toggle" type="button" title="收起侧边栏" aria-label="收起侧边栏">
+        <span id="sidebar-toggle-arrow" class="sidebar-toggle-arrow">›</span>
+        <span id="sidebar-toggle-label" class="sidebar-toggle-label">操作</span>
+      </button>
     </div>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
