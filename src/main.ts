@@ -27,6 +27,7 @@ const updateSchemeUI = () => {
          <span>重拳: <kbd>S</kbd> / <kbd>K</kbd></span>
          <span>上勾: <kbd>A+S</kbd></span>
          <span>抓取: <kbd>走近自动</kbd></span>
+         <span>加特林: <kbd>G</kbd> 装备 / <kbd>空格</kbd> 扫射</span>
          <span>暂停: <kbd>P</kbd></span>`
       : `<span>移动: <kbd>WASD</kbd> / <kbd>方向键</kbd></span>
          <span>冲刺: <kbd>双击左/右</kbd></span>
@@ -34,6 +35,7 @@ const updateSchemeUI = () => {
          <span>重拳: <kbd>K</kbd></span>
          <span>上勾: <kbd>J+K</kbd></span>
          <span>抓取: <kbd>走近自动</kbd></span>
+         <span>加特林: <kbd>G</kbd> 装备 / <kbd>空格</kbd> 扫射</span>
          <span>暂停: <kbd>P</kbd></span>`;
   }
 };

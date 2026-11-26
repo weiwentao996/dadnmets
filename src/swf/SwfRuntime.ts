@@ -1,4 +1,5 @@
 import { COMPILED_SCRIPTS } from './compiledScripts';
+import { GatlingWeapon } from '../game/GatlingWeapon';
 import {
   ButtonLeaf,
   DisplayChild,
@@ -66,6 +67,7 @@ export class SwfRuntime {
   private rafId = 0;
   private lastTime = 0;
   private accumulator = 0;
+  private readonly gatling: GatlingWeapon;
 
   public readonly Math = {
     abs: (x: any) => Math.abs(this.num(x)),
@@ -114,6 +116,7 @@ export class SwfRuntime {
     this.ctx = ctx;
     this.setupHiDpiCanvas();
     this.bindInputEvents();
+    this.gatling = new GatlingWeapon(this);
   }
 
   private setupHiDpiCanvas(): void {
@@ -154,6 +157,7 @@ export class SwfRuntime {
   public resetMovie(): void {
     void this.rafId;
     this.assets.stopAllSounds();
+    this.gatling.reset();
     this.actionQueue = [];
     this.hoveredButton = null;
     this.root = new MovieClip(
@@ -190,6 +194,7 @@ export class SwfRuntime {
   private stepTick(): void {
     this.root.advancePlayheadRecursive();
     this.flushActions();
+    this.gatling.update(this.pressedCodes.has('Space'));
   }
 
   public queueAction(scriptId: number, mc: MovieClip): void {
@@ -226,7 +231,12 @@ export class SwfRuntime {
     this.ctx.fillStyle = bgColor;
     this.ctx.fillRect(0, 0, stageWidth, stageHeight);
 
+    const shake = this.gatling.getShakeOffset();
+    this.ctx.save();
+    this.ctx.translate(shake.x, shake.y);
     this.root.render(this.ctx, IDENTITY_CXFORM, this.assets);
+    this.gatling.render(this.ctx);
+    this.ctx.restore();
 
     if (this.paused) {
       this.ctx.fillStyle = 'rgba(10, 10, 18, 0.65)';
@@ -322,6 +332,13 @@ export class SwfRuntime {
       this.assets.unlockAudio();
       if (e.code.startsWith('Arrow') || e.code === 'Space') {
         e.preventDefault();
+      }
+      if (e.code === 'KeyG') {
+        e.preventDefault();
+        if (!e.repeat && this.assets.ready) {
+          this.gatling.toggle();
+        }
+        return;
       }
       if (e.code === 'KeyP' || e.code === 'Escape') {
         this.paused = !this.paused;
