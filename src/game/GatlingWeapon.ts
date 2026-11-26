@@ -1,6 +1,6 @@
 import { MovieClip } from '../swf/MovieClip';
 import type { SwfRuntime } from '../swf/SwfRuntime';
-import type { Bounds } from '../swf/SwfTypes';
+import type { Bounds, Matrix2D } from '../swf/SwfTypes';
 
 const FIRE_INTERVAL_TICKS = 1;
 const BULLET_SPEED = 18;
@@ -10,6 +10,10 @@ const HEAVY_BULLET_DAMAGE = 6;
 const MAX_BULLETS = 180;
 const MAX_PARTICLES = 220;
 const OBJECT_HIT_COOLDOWN_TICKS = 8;
+const BODY_CHILD_DEPTH = 3 - 16384;
+const BARREL_TIP_OFFSET = 74;
+
+type PoseMode = 'held' | 'back' | 'knockdown' | 'hidden';
 
 interface Bullet {
   x: number;
@@ -50,23 +54,26 @@ interface HitTarget {
   distance: number;
 }
 
-interface WeaponPose {
+interface TargetPose {
+  mode: PoseMode;
   x: number;
   y: number;
-  facing: 1 | -1;
   rotation: number;
   scale: number;
 }
 
 /**
- * A TypeScript gameplay overlay that gives the original SWF character a
- * gatling gun without modifying the generated ActionScript.
+ * Flash-styled cel-shaded rotary cannon attached directly to the player's
+ * MovieClip render pass for proper depth sorting, clipDepth masking, and
+ * frame-synced pose/animation adaptation.
  */
 export class GatlingWeapon {
   private equipped = false;
   private fireTimer = 0;
   private sweepClock = 0;
+  private idleClock = 0;
   private barrelSpin = 0;
+  private barrelHeat = 0;
   private gunTilt = 0;
   private recoil = 0;
   private muzzleFlash = 0;
@@ -75,6 +82,15 @@ export class GatlingWeapon {
   private noticeTimer = 0;
   private shotCount = 0;
 
+  private poseMode: PoseMode = 'held';
+  private poseX = 6;
+  private poseY = -49;
+  private poseRot = 0;
+  private poseScale = 0.94;
+  private poseInitialized = false;
+
+  private activeGame: MovieClip | null = null;
+  private attachedPlayer: MovieClip | null = null;
   private readonly bullets: Bullet[] = [];
   private readonly particles: Particle[] = [];
   private readonly objectHitCooldowns = new Map<string, number>();
@@ -93,7 +109,9 @@ export class GatlingWeapon {
     this.particles.length = 0;
     this.muzzleFlash = 0;
     this.recoil = 0;
+    this.barrelHeat = 0;
     this.screenShake = 0;
+    this.poseInitialized = false;
     this.notice = this.equipped ? '加特林已装备 · 按住空格扫射' : '已收起加特林';
     this.noticeTimer = 90;
     return this.equipped;
@@ -101,28 +119,83 @@ export class GatlingWeapon {
 
   public reset(): void {
     this.equipped = false;
+    this.activeGame = null;
+    this.detachPlayerHooks();
+    this.notice = '';
+    this.noticeTimer = 0;
+    this.resetRunState();
+  }
+
+  private resetRunState(): void {
     this.fireTimer = 0;
     this.sweepClock = 0;
+    this.idleClock = 0;
     this.barrelSpin = 0;
+    this.barrelHeat = 0;
     this.gunTilt = 0;
     this.recoil = 0;
     this.muzzleFlash = 0;
     this.screenShake = 0;
-    this.notice = '';
-    this.noticeTimer = 0;
     this.shotCount = 0;
+    this.poseInitialized = false;
     this.bullets.length = 0;
     this.particles.length = 0;
     this.objectHitCooldowns.clear();
     this.destroyedObjects.clear();
   }
 
+  private detachPlayerHooks(): void {
+    if (this.attachedPlayer) {
+      this.attachedPlayer.onBeforeRender = null;
+      this.attachedPlayer.onAfterRender = null;
+      this.attachedPlayer = null;
+    }
+  }
+
+  private attachPlayerHooks(player: MovieClip): void {
+    if (this.attachedPlayer === player) return;
+    this.detachPlayerHooks();
+    this.attachedPlayer = player;
+    player.onBeforeRender = (ctx, world, scale, alpha) => {
+      if (!this.equipped) return;
+      if (this.poseMode === 'back' || this.poseMode === 'knockdown') {
+        this.renderAttachedWeapon(ctx, world, scale, alpha, false);
+      }
+    };
+    player.onAfterRender = (ctx, world, scale, alpha) => {
+      if (!this.equipped) return;
+      if (this.poseMode === 'held') {
+        this.renderAttachedWeapon(ctx, world, scale, alpha, true);
+      }
+    };
+  }
+
   public update(fireHeld: boolean): void {
+    const scene = this.resolveScene();
+    if (!scene) {
+      if (this.activeGame !== null) {
+        this.activeGame = null;
+        this.detachPlayerHooks();
+        this.resetRunState();
+      }
+      this.noticeTimer = Math.max(0, this.noticeTimer - 1);
+      this.gunTilt *= 0.75;
+      return;
+    }
+
+    if (scene.game !== this.activeGame) {
+      this.activeGame = scene.game;
+      this.resetRunState();
+    }
+    this.attachPlayerHooks(scene.player);
+
+    this.idleClock++;
     this.noticeTimer = Math.max(0, this.noticeTimer - 1);
     this.muzzleFlash = Math.max(0, this.muzzleFlash - 1);
     this.recoil *= 0.68;
     this.screenShake *= 0.72;
-    this.barrelSpin += this.fireTimer > 0 ? 1.65 : 0.12;
+    this.barrelHeat = Math.max(0, this.barrelHeat - 0.024);
+    this.barrelSpin += this.fireTimer > 0 ? 1.55 : 0.06;
 
     this.updateProjectiles();
     for (const [name, ticks] of this.objectHitCooldowns) {
@@ -133,30 +206,128 @@ export class GatlingWeapon {
       }
     }
 
-    const scene = this.resolveScene();
-    if (!scene) {
-      this.gunTilt *= 0.75;
-      return;
-    }
+    const scenePaused = this.isScenePaused(scene);
+    const canAimAndFire = !scenePaused && this.equipped && fireHeld;
+    this.updatePose(scene.player, canAimAndFire);
 
-    const facing = this.getFacing(scene.player);
-    const sweep =
-      Math.sin(this.sweepClock * 0.23) * 1.8 +
-      Math.sin(this.sweepClock * 0.071) * 0.55;
-    this.sweepClock++;
-
-    if (!this.equipped || !fireHeld) {
+    if (scenePaused || !this.equipped || !fireHeld || this.poseMode !== 'held') {
       this.fireTimer = 0;
       this.gunTilt *= 0.72;
       return;
     }
 
-    this.gunTilt += (sweep * 0.027 - this.gunTilt) * 0.3;
+    const facing = this.getFacing(scene.player);
+    const sweep =
+      Math.sin(this.sweepClock * 0.23) * 1.65 +
+      Math.sin(this.sweepClock * 0.071) * 0.5;
+    this.sweepClock++;
+
+    this.gunTilt += (sweep * 0.025 - this.gunTilt) * 0.3;
     this.fireTimer--;
     if (this.fireTimer > 0) return;
 
     this.fireTimer = FIRE_INTERVAL_TICKS;
     this.fire(scene, facing, sweep);
+  }
+
+  private updatePose(player: MovieClip, firing: boolean): void {
+    const target = this.computeTargetPose(player, firing);
+    const prevLayer = this.poseMode === 'held' ? 'front' : 'back';
+    const nextLayer = target.mode === 'held' ? 'front' : 'back';
+    this.poseMode = target.mode;
+
+    if (!this.poseInitialized || prevLayer !== nextLayer) {
+      this.poseX = target.x;
+      this.poseY = target.y;
+      this.poseRot = target.rotation;
+      this.poseScale = target.scale;
+      this.poseInitialized = true;
+      return;
+    }
+
+    const blend = 0.45;
+    this.poseX += (target.x - this.poseX) * blend;
+    this.poseY += (target.y - this.poseY) * blend;
+    this.poseRot += (target.rotation - this.poseRot) * blend;
+    this.poseScale += (target.scale - this.poseScale) * blend;
+  }
+
+  private computeTargetPose(player: MovieClip, firing: boolean): TargetPose {
+    const frame = player.currentFrame;
+    const bodyChild = player.childrenByDepth.get(BODY_CHILD_DEPTH);
+    const bodyFrame = bodyChild && bodyChild.kind === 'mc' ? bodyChild.currentFrame : 1;
+    const bodyTotal =
+      bodyChild && bodyChild.kind === 'mc' ? Math.max(1, bodyChild.totalFrames) : 1;
+
+    // skeleton (27) and die (38): hide weapon cleanly
+    if (frame === 27 || frame === 38) {
+      return { mode: 'hidden', x: 0, y: -48, rotation: 0, scale: 0.94 };
+    }
+
+    // juggle1 (28), bounce1 (29), bounce2 (30), hitground1 (31): tumbled behind body
+    if (frame >= 28 && frame <= 31) {
+      const groundDrop = frame === 31 ? -18 : -28;
+      return {
+        mode: 'knockdown',
+        x: -14,
+        y: groundDrop,
+        rotation: -1.18,
+        scale: 0.88,
+      };
+    }
+
+    // stand (1)
+    if (frame === 1) {
+      const breath = Math.sin(this.idleClock * 0.14) * 1.2;
+      return {
+        mode: 'held',
+        x: 6,
+        y: -49 + breath,
+        rotation: 0.015 + this.gunTilt - this.recoil * 0.032,
+        scale: 0.94,
+      };
+    }
+
+    // walk (2): 11-frame cycle, sync double stride bounce & slight pitch
+    if (frame === 2) {
+      const phase = ((bodyFrame - 1) / bodyTotal) * Math.PI * 2;
+      const bounce = -Math.abs(Math.sin(phase)) * 4.4;
+      const swayX = Math.cos(phase) * 2.2;
+      const strideTilt = Math.sin(phase) * 0.05;
+      return {
+        mode: 'held',
+        x: 7 + swayX,
+        y: -48 + bounce,
+        rotation: (firing ? 0.01 : 0.045) + strideTilt + this.gunTilt - this.recoil * 0.03,
+        scale: 0.94,
+      };
+    }
+
+    // dash (3): 6-frame cycle, lean forward aggressively
+    if (frame === 3) {
+      const phase = ((bodyFrame - 1) / bodyTotal) * Math.PI * 2;
+      const bounce = -Math.abs(Math.sin(phase)) * 3.4;
+      const surgeX = Math.cos(phase) * 2.4;
+      return {
+        mode: 'held',
+        x: 11 + surgeX,
+        y: -45 + bounce,
+        rotation: (firing ? 0.03 : 0.15) + Math.sin(phase) * 0.045 + this.gunTilt,
+        scale: 0.94,
+      };
+    }
+
+    // Melee attacks, grab/carry/throw, flinch, cutscenes: sling cleanly behind back
+    const actionPhase = ((bodyFrame - 1) / bodyTotal) * Math.PI * 2;
+    const actionBob = Math.sin(actionPhase) * 2.4;
+    const isCarry = frame === 22;
+    return {
+      mode: 'back',
+      x: isCarry ? -18 : -14,
+      y: (isCarry ? -52 : -56) + actionBob,
+      rotation: isCarry ? -0.92 : -0.76 + Math.sin(actionPhase) * 0.05,
+      scale: 0.88,
+    };
   }
 
   public getShakeOffset(): { x: number; y: number } {
@@ -181,14 +352,40 @@ export class GatlingWeapon {
       gameMatrix[4],
       gameMatrix[5]
     );
-
-    if (this.equipped) {
-      this.drawWeapon(ctx, scene.player);
-    }
     this.drawProjectiles(ctx);
     ctx.restore();
 
     this.drawStatus(ctx);
+  }
+
+  private renderAttachedWeapon(
+    ctx: CanvasRenderingContext2D,
+    world: Matrix2D,
+    scale: number,
+    alpha: number,
+    heldInFront: boolean
+  ): void {
+    ctx.save();
+    ctx.setTransform(
+      world[0] * scale,
+      world[1] * scale,
+      world[2] * scale,
+      world[3] * scale,
+      world[4] * scale,
+      world[5] * scale
+    );
+    ctx.globalAlpha = alpha;
+    ctx.translate(this.poseX, this.poseY);
+    ctx.rotate(this.poseRot);
+    ctx.scale(this.poseScale, this.poseScale);
+    if (heldInFront) {
+      ctx.translate(-this.recoil * 3.2, 0);
+    }
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    this.drawCartoonGatling(ctx, heldInFront);
+    ctx.restore();
   }
 
   private resolveScene(): GameScene | null {
@@ -200,36 +397,17 @@ export class GatlingWeapon {
     return { game, player };
   }
 
+  private isScenePaused(scene: GameScene): boolean {
+    return this.rt.bool(this.rt.get(scene.game, 'pause'));
+  }
+
+  private isInIntroState(target: MovieClip): boolean {
+    const introFrame = target.timeline.labels['intro'];
+    return introFrame !== undefined && target.currentFrame === introFrame;
+  }
+
   private getFacing(player: MovieClip): 1 | -1 {
     return this.rt.num(this.rt.get(player, '_xscale')) < 0 ? -1 : 1;
-  }
-
-  private drawWeapon(
-    ctx: CanvasRenderingContext2D,
-    player: MovieClip
-  ): void {
-    const facing = this.getFacing(player);
-    const pose: WeaponPose = {
-      x: this.rt.num(this.rt.get(player, '_x')),
-      y: this.rt.num(this.rt.get(player, '_y')) - 61,
-      facing,
-      rotation: this.gunTilt,
-      scale: 1.08,
-    };
-    this.drawWeaponHardware(ctx, pose);
-    this.drawWeaponForeground(ctx, pose);
-  }
-
-  private transformWeapon(
-    ctx: CanvasRenderingContext2D,
-    pose: WeaponPose
-  ): void {
-    ctx.translate(pose.x, pose.y);
-    ctx.scale(pose.facing * pose.scale, pose.scale);
-    ctx.rotate(pose.rotation);
-    ctx.translate(-this.recoil * 4, 0);
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
   }
 
   private fire(scene: GameScene, facing: 1 | -1, sweep: number): void {
@@ -238,8 +416,11 @@ export class GatlingWeapon {
     const heavy = this.shotCount % 6 === 5;
     const playerX = this.rt.num(this.rt.get(scene.player, '_x'));
     const playerY = this.rt.num(this.rt.get(scene.player, '_y'));
-    const muzzleX = playerX + facing * 90;
-    const muzzleY = playerY - 58;
+    const reach = (BARREL_TIP_OFFSET - this.recoil * 3.2) * this.poseScale;
+    const localMuzzleX = this.poseX + Math.cos(this.poseRot) * reach;
+    const localMuzzleY = this.poseY + Math.sin(this.poseRot) * reach;
+    const muzzleX = playerX + facing * localMuzzleX;
+    const muzzleY = playerY + localMuzzleY;
 
     this.bullets.push({
       x: muzzleX,
@@ -247,16 +428,17 @@ export class GatlingWeapon {
       previousX: muzzleX,
       previousY: muzzleY,
       vx: facing * (BULLET_SPEED + Math.random() * 4),
-      vy: sweep + (Math.random() - 0.5) * (heavy ? 1.1 : 0.7),
+      vy: sweep + Math.sin(this.poseRot) * 6 + (Math.random() - 0.5) * (heavy ? 1.0 : 0.65),
       life: BULLET_LIFE,
       damage: heavy ? HEAVY_BULLET_DAMAGE : BULLET_DAMAGE,
       heavy,
     });
 
-    this.recoil = Math.min(2.6, this.recoil + (heavy ? 0.95 : 0.62));
+    this.recoil = Math.min(2.5, this.recoil + (heavy ? 0.9 : 0.58));
+    this.barrelHeat = Math.min(1, this.barrelHeat + 0.08);
     this.muzzleFlash = heavy ? 4 : 2;
-    this.screenShake = Math.min(5.5, this.screenShake + (heavy ? 2.4 : 0.95));
-    this.spawnShell(playerX + facing * 13, playerY - 51, facing);
+    this.screenShake = Math.min(5.0, this.screenShake + (heavy ? 2.1 : 0.85));
+    this.spawnShell(playerX + facing * (this.poseX - 4), playerY + this.poseY - 6, facing);
     if (this.shotCount % 2 === 0) {
       this.spawnSmoke(muzzleX, muzzleY, facing);
     }
@@ -269,6 +451,7 @@ export class GatlingWeapon {
 
   private updateProjectiles(): void {
     const scene = this.resolveScene();
+    const scenePaused = scene ? this.isScenePaused(scene) : false;
 
     for (let i = this.bullets.length - 1; i >= 0; i--) {
       const bullet = this.bullets[i];
@@ -278,7 +461,7 @@ export class GatlingWeapon {
       bullet.y += bullet.vy;
       bullet.life--;
 
-      const hit = scene ? this.findHit(scene, bullet) : null;
+      const hit = scene && !scenePaused ? this.findHit(scene, bullet) : null;
       if (hit) {
         if (hit.kind === 'enemy') {
           this.applyEnemyHit(scene!, hit.mc, bullet);
@@ -329,6 +512,7 @@ export class GatlingWeapon {
       if (!kid || kid.removed) continue;
       if (this.rt.num(this.rt.get(kid, 'health')) <= 0) continue;
       if (this.rt.bool(this.rt.get(kid, 'nohit'))) continue;
+      if (this.isInIntroState(kid)) continue;
 
       const kidX = this.rt.num(this.rt.get(kid, '_x'));
       const kidY = this.rt.num(this.rt.get(kid, '_y'));
@@ -392,9 +576,6 @@ export class GatlingWeapon {
     this.rt.call(scene.game, 'f_damage', [kid, bullet.damage]);
     const health = this.rt.num(this.rt.get(kid, 'health'));
     if (health <= 0) {
-      // The regular hit pose is a stopped frame. A lethal shot must enter the
-      // knockdown clip so the body's death frames can set alive=false and
-      // report the kill through f_kiddie.
       this.rt.set(kid, 'nohit', true);
       this.rt.callProp(kid, 'gotoandstop', ['hitground1']);
     } else {
@@ -433,8 +614,6 @@ export class GatlingWeapon {
       return;
     }
 
-    // Match the fist's handling for ordinary props: launch them in the
-    // direction the character is facing instead of inventing separate damage.
     this.rt.call(scene.game, 'f_flipinverse', [object, scene.player]);
     this.rt.set(object, 'speed_toss_y', -6);
     this.rt.set(object, 'speed_toss_x', direction * (10 + Math.random() * 6));
@@ -568,256 +747,285 @@ export class GatlingWeapon {
     this.particles.push(particle);
   }
 
-  private drawWeaponHardware(
+  /**
+   * Cel-shaded Flash vector style rotary cannon matching the thick black ink
+   * outlines, flat 2-tone shading, and chunky proportions of the original SWF art.
+   */
+  private drawCartoonGatling(
     ctx: CanvasRenderingContext2D,
-    pose: WeaponPose
+    heldInFront: boolean
   ): void {
-    ctx.save();
-    this.transformWeapon(ctx, pose);
+    const ink = '#09080c';
 
-    // Shoulder harness keeps the oversized cannon physically tied to the kid.
-    ctx.strokeStyle = '#130d18';
-    ctx.lineWidth = 5;
-    ctx.beginPath();
-    ctx.moveTo(-20, -24);
-    ctx.lineTo(-9, 24);
-    ctx.stroke();
-    ctx.strokeStyle = '#b68a3a';
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    ctx.moveTo(-20, -24);
-    ctx.lineTo(-9, 24);
-    ctx.stroke();
-
-    // Arms wrap around the receiver so the weapon reads as being carried.
-    ctx.fillStyle = '#6b3cc2';
-    ctx.strokeStyle = '#160d25';
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    ctx.moveTo(-10, 16);
-    ctx.quadraticCurveTo(2, 15, 12, 4);
-    ctx.lineTo(22, 9);
-    ctx.quadraticCurveTo(10, 26, -8, 25);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.moveTo(-5, 10);
-    ctx.quadraticCurveTo(8, 6, 20, -1);
-    ctx.lineTo(25, 5);
-    ctx.quadraticCurveTo(10, 15, 0, 18);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Shoulder stock and receiver.
-    ctx.fillStyle = '#343b39';
-    ctx.beginPath();
-    ctx.moveTo(-25, -13);
-    ctx.lineTo(-10, -20);
-    ctx.lineTo(25, -18);
-    ctx.lineTo(36, -7);
-    ctx.lineTo(36, 11);
-    ctx.lineTo(22, 21);
-    ctx.lineTo(-8, 19);
-    ctx.lineTo(-24, 8);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = '#59645e';
-    ctx.beginPath();
-    ctx.moveTo(-12, -12);
-    ctx.lineTo(23, -14);
-    ctx.lineTo(32, -5);
-    ctx.lineTo(30, 9);
-    ctx.lineTo(17, 15);
-    ctx.lineTo(-7, 12);
-    ctx.lineTo(-16, 4);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Armored crest and glowing furnace vents.
-    ctx.fillStyle = '#414947';
-    ctx.beginPath();
-    ctx.moveTo(-13, -21);
-    ctx.lineTo(4, -29);
-    ctx.lineTo(10, -21);
-    ctx.lineTo(27, -19);
-    ctx.lineTo(36, -9);
-    ctx.lineTo(23, -10);
-    ctx.lineTo(16, -15);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.globalAlpha = 0.55 + Math.sin(this.barrelSpin * 0.7) * 0.2;
-    ctx.fillStyle = '#ff5526';
-    for (let i = 0; i < 3; i++) {
-      ctx.fillRect(1 + i * 7, -8, 4.5, 12);
-    }
-    ctx.globalAlpha = 1;
-
-    // Oversized drum magazine and exposed brass feed belt.
-    ctx.fillStyle = '#303633';
-    ctx.beginPath();
-    ctx.arc(-3, 22, 16, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = '#7f8967';
-    ctx.beginPath();
-    ctx.arc(-3, 22, 10.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = '#242a27';
-    ctx.beginPath();
-    ctx.arc(-3, 22, 4.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.strokeStyle = '#d9b74c';
-    ctx.lineWidth = 3;
-    for (let i = 0; i < 6; i++) {
+    // Diagonal shoulder sling strap connecting naturally to the torso
+    if (heldInFront) {
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 6.5;
       ctx.beginPath();
-      ctx.moveTo(6 + i * 4.2, 18 - i * 2.8);
-      ctx.lineTo(9.6 + i * 4.2, 14 - i * 2.8);
+      ctx.moveTo(-18, -26);
+      ctx.quadraticCurveTo(-8, -6, 0, 12);
       ctx.stroke();
-    }
 
-    // Rotating multi-barrel cluster.
-    ctx.strokeStyle = '#130f16';
-    ctx.lineWidth = 2.5;
-    ctx.fillStyle = '#1b201f';
-    ctx.beginPath();
-    ctx.arc(34, 0, 16, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = '#727c76';
-    ctx.beginPath();
-    ctx.arc(34, 0, 11.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.strokeStyle = '#130f16';
-    ctx.lineWidth = 2.2;
-    ctx.fillStyle = '#68736d';
-    for (let i = -2; i <= 2; i++) {
-      const wave = Math.sin(this.barrelSpin + i * 1.3) * 3.2;
-      ctx.fillStyle = i === 0 ? '#9ca7a1' : '#68736d';
+      ctx.strokeStyle = '#3b255a';
+      ctx.lineWidth = 3.2;
       ctx.beginPath();
-      ctx.roundRect(33 + i * 0.4, i * 4.1 + wave - 2.2, 55, 4.4, 2);
+      ctx.moveTo(-18, -26);
+      ctx.quadraticCurveTo(-8, -6, 0, 12);
+      ctx.stroke();
+
+      // Strap buckle
+      ctx.fillStyle = '#f2b824';
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.roundRect(-14, -14, 7, 6, 1.5);
       ctx.fill();
       ctx.stroke();
     }
 
-    // Angular muzzle collar for the heavy-cannon silhouette.
-    ctx.fillStyle = '#272e2c';
+    // Rear grip / trigger guard
+    ctx.fillStyle = '#252333';
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2.8;
     ctx.beginPath();
-    ctx.moveTo(78, -18);
-    ctx.lineTo(91, -13);
-    ctx.lineTo(95, 0);
-    ctx.lineTo(91, 13);
-    ctx.lineTo(78, 18);
-    ctx.lineTo(83, 0);
+    ctx.moveTo(-19, 6);
+    ctx.lineTo(-24, 19);
+    ctx.lineTo(-14, 21);
+    ctx.lineTo(-10, 9);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = '#151918';
+    // Top carry handle (chainsaw-style grip bar)
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 6.2;
     ctx.beginPath();
-    ctx.ellipse(93, 0, 5, 11, 0, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.moveTo(-9, -12);
+    ctx.lineTo(-6, -24);
+    ctx.lineTo(14, -24);
+    ctx.lineTo(17, -11);
     ctx.stroke();
-    ctx.fillStyle = this.muzzleFlash > 0 ? '#ffd45b' : '#ff6a25';
+
+    ctx.strokeStyle = '#4e5266';
+    ctx.lineWidth = 2.6;
     ctx.beginPath();
-    ctx.ellipse(94, 0, 2.4, 6.6, 0, 0, Math.PI * 2);
+    ctx.moveTo(-9, -12);
+    ctx.lineTo(-6, -24);
+    ctx.lineTo(14, -24);
+    ctx.lineTo(17, -11);
+    ctx.stroke();
+
+    // Chunky underslung caution-yellow ammo drum (2-tone cel shaded)
+    ctx.fillStyle = '#f2b824';
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.arc(1, 16, 13.5, 0, Math.PI * 2);
     ctx.fill();
 
+    // Lower cel shadow crescent on drum
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(1, 16, 12.2, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.fillStyle = '#c98810';
+    ctx.beginPath();
+    ctx.arc(-2, 21, 14, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
-  }
 
-  private drawWeaponForeground(
-    ctx: CanvasRenderingContext2D,
-    pose: WeaponPose
-  ): void {
-    const flashStrength = Math.min(1, this.muzzleFlash / 4);
-    ctx.save();
-    this.transformWeapon(ctx, pose);
-
-    // Front grip and both forearms connect the weapon back into the torso.
-    ctx.fillStyle = '#4d5752';
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2.8;
     ctx.beginPath();
-    ctx.roundRect(30, 11, 7, 18, 3);
+    ctx.arc(1, 16, 13.5, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Drum center hub
+    ctx.fillStyle = '#2d2b3d';
+    ctx.beginPath();
+    ctx.arc(1, 16, 5.2, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
 
-    ctx.fillStyle = '#6b3cc2';
-    ctx.strokeStyle = '#160d25';
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    ctx.moveTo(-5, 24);
-    ctx.quadraticCurveTo(1, 16, 12, 5);
-    ctx.lineTo(20, 10);
-    ctx.quadraticCurveTo(8, 20, 5, 29);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.moveTo(8, 19);
-    ctx.quadraticCurveTo(23, 8, 40, 14);
-    ctx.lineTo(36, 23);
-    ctx.quadraticCurveTo(22, 19, 14, 25);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Pale hands overlap the receiver and front grip.
-    ctx.fillStyle = '#f1edf7';
-    ctx.strokeStyle = '#241c2f';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.ellipse(34, 15, 5.4, 4.6, -0.25, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.ellipse(10, 8, 5, 4.1, 0.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    if (flashStrength > 0) {
-      ctx.save();
-      ctx.translate(96, 0);
-      ctx.globalAlpha = flashStrength;
-      const glow = ctx.createRadialGradient(0, 0, 1, 0, 0, 40);
-      glow.addColorStop(0, '#ffffff');
-      glow.addColorStop(0.18, '#fff59d');
-      glow.addColorStop(0.5, '#ffad20');
-      glow.addColorStop(1, 'rgba(255, 75, 0, 0)');
-      ctx.fillStyle = glow;
+    // Chunky brass ammo belt links feeding upward
+    ctx.fillStyle = '#ffcf40';
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2.0;
+    for (let i = 0; i < 4; i++) {
       ctx.beginPath();
-      ctx.arc(0, 0, 40, 0, Math.PI * 2);
+      ctx.roundRect(10 + i * 2.4, 11 - i * 3.1, 6.2, 3.6, 1.2);
       ctx.fill();
-      ctx.fillStyle = '#fff7b2';
+      ctx.stroke();
+    }
+
+    // Main chunky receiver housing (cel-shaded dark gunmetal-purple)
+    ctx.fillStyle = '#3b3c4f';
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 3.0;
+    ctx.beginPath();
+    ctx.moveTo(-22, -9);
+    ctx.lineTo(-14, -14);
+    ctx.lineTo(20, -14);
+    ctx.lineTo(27, -7);
+    ctx.lineTo(27, 9);
+    ctx.lineTo(18, 13);
+    ctx.lineTo(-15, 13);
+    ctx.lineTo(-22, 6);
+    ctx.closePath();
+    ctx.fill();
+
+    // Crisp top cel highlight & bottom shadow band
+    ctx.fillStyle = '#60637d';
+    ctx.beginPath();
+    ctx.moveTo(-13, -12.5);
+    ctx.lineTo(19, -12.5);
+    ctx.lineTo(24, -7.5);
+    ctx.lineTo(-18, -7.5);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#242433';
+    ctx.beginPath();
+    ctx.moveTo(-18, 4);
+    ctx.lineTo(25, 4);
+    ctx.lineTo(18, 11.5);
+    ctx.lineTo(-14, 11.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Re-stroke receiver outline cleanly on top of cel bands
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 3.0;
+    ctx.beginPath();
+    ctx.moveTo(-22, -9);
+    ctx.lineTo(-14, -14);
+    ctx.lineTo(20, -14);
+    ctx.lineTo(27, -7);
+    ctx.lineTo(27, 9);
+    ctx.lineTo(18, 13);
+    ctx.lineTo(-15, 13);
+    ctx.lineTo(-22, 6);
+    ctx.closePath();
+    ctx.stroke();
+
+    // Side ejection port & hazard accent stripe
+    ctx.fillStyle = '#15141e';
+    ctx.beginPath();
+    ctx.roundRect(-8, -5, 13, 6.5, 2);
+    ctx.fill();
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2.0;
+    ctx.stroke();
+
+    // Rotating 4-barrel cartoon cluster (drawn back-to-front by vertical wave)
+    const barrels: Array<{ y: number; shade: string }> = [];
+    for (let i = 0; i < 4; i++) {
+      const angle = this.barrelSpin + (i * Math.PI) / 2;
+      const y = Math.sin(angle) * 7.2;
+      const frontness = Math.cos(angle);
+      const shade =
+        frontness > 0.35 ? '#878fa6' : frontness > -0.35 ? '#5c6278' : '#35384a';
+      barrels.push({ y, shade });
+    }
+    barrels.sort((a, b) => a.y - b.y);
+
+    for (const b of barrels) {
+      ctx.fillStyle = b.shade;
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 2.4;
       ctx.beginPath();
-      ctx.moveTo(0, -14);
-      ctx.lineTo(32, 0);
-      ctx.lineTo(0, 14);
-      ctx.lineTo(8, 0);
+      ctx.roundRect(24, b.y - 2.6, 48, 5.2, 2.2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Subtle hot barrel tip glow when firing continuously
+      if (this.barrelHeat > 0.08) {
+        ctx.save();
+        ctx.globalAlpha = Math.min(0.75, this.barrelHeat * 0.75);
+        ctx.fillStyle = '#ff6a1a';
+        ctx.beginPath();
+        ctx.roundRect(54, b.y - 1.5, 16, 3.0, 1.2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // Mid barrel clamp band
+    ctx.fillStyle = '#2d2f40';
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.roundRect(41, -11.5, 7.5, 23, 2.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Front muzzle collar with caution-yellow stripe
+    ctx.fillStyle = '#262838';
+    ctx.beginPath();
+    ctx.roundRect(62, -12, 10, 24, 3);
+    ctx.fill();
+    ctx.fillStyle = '#f2b824';
+    ctx.fillRect(65, -10.5, 3.8, 21);
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.roundRect(62, -12, 10, 24, 3);
+    ctx.stroke();
+
+    // Cartoon hands gripping the carry handle & rear grip (held mode only, no extra arms!)
+    if (heldInFront) {
+      ctx.fillStyle = '#f4f0fa';
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 2.6;
+      // Front hand on top carry handle
+      ctx.beginPath();
+      ctx.ellipse(4, -23.5, 6.2, 4.8, 0.08, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Rear hand on trigger grip
+      ctx.beginPath();
+      ctx.ellipse(-16, 11, 5.8, 4.8, -0.22, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Comic cel-shaded jagged muzzle flash (matches original Flash FX style)
+    if (heldInFront && this.muzzleFlash > 0) {
+      const s = 0.75 + (this.muzzleFlash / 4) * 0.45;
+      ctx.save();
+      ctx.translate(BARREL_TIP_OFFSET, 0);
+      ctx.scale(s, s);
+      ctx.rotate((this.shotCount % 3 - 1) * 0.14);
+
+      // Outer orange-gold comic burst with thick black ink outline
+      ctx.fillStyle = '#ff8c1a';
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(0, -10);
+      ctx.lineTo(13, -15);
+      ctx.lineTo(10, -5);
+      ctx.lineTo(31, 0);
+      ctx.lineTo(10, 5);
+      ctx.lineTo(14, 15);
+      ctx.lineTo(0, 10);
+      ctx.lineTo(4, 0);
       ctx.closePath();
       ctx.fill();
-      ctx.fillStyle = '#ff9d22';
+      ctx.stroke();
+
+      // Inner bright yellow-white flash core
+      ctx.fillStyle = '#fff6a6';
       ctx.beginPath();
-      ctx.moveTo(4, -7);
-      ctx.lineTo(23, 0);
-      ctx.lineTo(4, 7);
+      ctx.moveTo(2, -6);
+      ctx.lineTo(20, 0);
+      ctx.lineTo(2, 6);
+      ctx.lineTo(5, 0);
       ctx.closePath();
       ctx.fill();
       ctx.restore();
     }
-
-    ctx.restore();
   }
 
   private drawProjectiles(ctx: CanvasRenderingContext2D): void {

@@ -6,6 +6,7 @@ import {
   EditTextLeaf,
   hitTestButtonsRecursive,
   MovieClip,
+  RenderState,
   ShapeLeaf,
 } from './MovieClip';
 import { AsSoundObject, SwfAssets } from './SwfAssets';
@@ -56,8 +57,13 @@ export class SwfRuntime {
   private readonly ctx: CanvasRenderingContext2D;
   private renderScale = 1;
 
-  private actionQueue: Array<() => void> = [];
+  private actionScripts: number[] = [];
+  private actionTargets: Array<MovieClip | null> = [];
+  private actionCallbacks: Array<(() => void) | null> = [];
+  private actionHead = 0;
   private flushingActions = false;
+  private readonly renderState: RenderState = { scale: 1, alpha: -1 };
+  private readonly rootWorldMatrix: Matrix2D = [1, 0, 0, 1, 0, 0];
 
   private pressedCodes = new Set<string>();
   private hoveredButton: ButtonLeaf | null = null;
@@ -160,7 +166,10 @@ export class SwfRuntime {
     void this.rafId;
     this.assets.stopAllSounds();
     this.gatling.reset();
-    this.actionQueue = [];
+    this.actionScripts.length = 0;
+    this.actionTargets.length = 0;
+    this.actionCallbacks.length = 0;
+    this.actionHead = 0;
     this.hoveredButton = null;
     this.needsRender = true;
     this.root = new MovieClip(
@@ -191,19 +200,25 @@ export class SwfRuntime {
   private stepTick(): void {
     this.root.advancePlayheadRecursive();
     this.flushActions();
+    if (this.hoveredButton && this.hoveredButton._parent.removed) {
+      this.hoveredButton.hovered = false;
+      this.hoveredButton.pressed = false;
+      this.hoveredButton = null;
+      this.canvas.style.cursor = 'default';
+    }
     this.gatling.update(this.pressedCodes.has('Space'));
   }
 
   public queueAction(scriptId: number, mc: MovieClip): void {
-    this.actionQueue.push(() => {
-      if (mc.removed) return;
-      const fn = COMPILED_SCRIPTS[scriptId];
-      if (fn) fn(this, mc, mc);
-    });
+    this.actionScripts.push(scriptId);
+    this.actionTargets.push(mc);
+    this.actionCallbacks.push(null);
   }
 
   public queueDynamicCallback(cb: () => void): void {
-    this.actionQueue.push(cb);
+    this.actionScripts.push(-1);
+    this.actionTargets.push(null);
+    this.actionCallbacks.push(cb);
   }
 
   public flushActions(): void {
@@ -211,31 +226,59 @@ export class SwfRuntime {
     this.flushingActions = true;
     let guard = 0;
     try {
-      while (this.actionQueue.length > 0 && guard < 20000) {
-        const task = this.actionQueue.shift()!;
-        task();
+      while (this.actionHead < this.actionScripts.length && guard < 20000) {
+        const idx = this.actionHead++;
+        const scriptId = this.actionScripts[idx];
+        if (scriptId >= 0) {
+          const mc = this.actionTargets[idx];
+          if (mc && !mc.removed) {
+            const fn = COMPILED_SCRIPTS[scriptId];
+            if (fn) fn(this, mc, mc);
+          }
+        } else {
+          const cb = this.actionCallbacks[idx];
+          if (cb) cb();
+        }
         guard++;
       }
     } finally {
+      this.actionScripts.length = 0;
+      this.actionTargets.length = 0;
+      this.actionCallbacks.length = 0;
+      this.actionHead = 0;
       this.flushingActions = false;
     }
   }
 
   private renderFrame(): void {
     const { stageWidth, stageHeight, bgColor } = this.assets.scene;
-    this.ctx.setTransform(this.renderScale, 0, 0, this.renderScale, 0, 0);
-    this.ctx.save();
+    const s = this.renderScale;
+    this.ctx.setTransform(s, 0, 0, s, 0, 0);
+    this.ctx.globalAlpha = 1;
     this.ctx.fillStyle = bgColor;
     this.ctx.fillRect(0, 0, stageWidth, stageHeight);
 
     const shake = this.gatling.getShakeOffset();
-    this.ctx.save();
-    this.ctx.translate(shake.x, shake.y);
-    this.root.render(this.ctx, IDENTITY_CXFORM, this.assets);
+    this.rootWorldMatrix[4] = shake.x;
+    this.rootWorldMatrix[5] = shake.y;
+    this.renderState.scale = s;
+    this.renderState.alpha = 1;
+    this.root.render(
+      this.ctx,
+      IDENTITY_CXFORM,
+      this.assets,
+      this.rootWorldMatrix,
+      0,
+      this.renderState
+    );
+
+    this.ctx.setTransform(s, 0, 0, s, shake.x * s, shake.y * s);
+    this.ctx.globalAlpha = 1;
     this.gatling.render(this.ctx);
-    this.ctx.restore();
 
     if (this.paused) {
+      this.ctx.setTransform(s, 0, 0, s, 0, 0);
+      this.ctx.globalAlpha = 1;
       this.ctx.fillStyle = 'rgba(10, 10, 18, 0.65)';
       this.ctx.fillRect(0, 0, stageWidth, stageHeight);
       this.ctx.fillStyle = '#facc15';
@@ -246,7 +289,6 @@ export class SwfRuntime {
       this.ctx.font = '15px sans-serif';
       this.ctx.fillText('按 P 或 Esc 继续游戏', stageWidth / 2, stageHeight / 2 + 28);
     }
-    this.ctx.restore();
   }
 
   private drawLoadingScreen(pct: number): void {
@@ -411,7 +453,7 @@ export class SwfRuntime {
 
   private runButtonActions(btn: ButtonLeaf, ev: string): void {
     const sids = btn.data.actions[ev];
-    if (!sids || !btn._parent) return;
+    if (!sids || !btn._parent || btn._parent.removed) return;
     for (const sid of sids) {
       const fn = COMPILED_SCRIPTS[sid];
       if (fn) fn(this, btn._parent, btn._parent);

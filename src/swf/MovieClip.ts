@@ -3,7 +3,6 @@ import type { SwfRuntime } from './SwfRuntime';
 import {
   Bounds,
   ButtonData,
-  concatCxForm,
   CxForm,
   EditTextData,
   IDENTITY_MATRIX,
@@ -17,6 +16,51 @@ import {
 const TIMELINE_DEPTH_OFFSET = -16384;
 const CULL_MARGIN = 16;
 const renderMatrixStack: Matrix2D[] = [];
+const cxFormStack: CxForm[] = [];
+
+export interface RenderState {
+  scale: number;
+  alpha: number;
+}
+
+function concatCxFormInto(depth: number, parent: CxForm, child: CxForm | null): CxForm {
+  if (!child) return parent;
+  let out = cxFormStack[depth];
+  if (!out) {
+    out = [256, 256, 256, 256, 0, 0, 0, 0];
+    cxFormStack[depth] = out;
+  }
+  out[0] = (parent[0] * child[0]) >> 8;
+  out[1] = (parent[1] * child[1]) >> 8;
+  out[2] = (parent[2] * child[2]) >> 8;
+  out[3] = (parent[3] * child[3]) >> 8;
+  let v = ((parent[0] * child[4]) >> 8) + parent[4];
+  out[4] = v < -255 ? -255 : v > 255 ? 255 : v;
+  v = ((parent[1] * child[5]) >> 8) + parent[5];
+  out[5] = v < -255 ? -255 : v > 255 ? 255 : v;
+  v = ((parent[2] * child[6]) >> 8) + parent[6];
+  out[6] = v < -255 ? -255 : v > 255 ? 255 : v;
+  v = ((parent[3] * child[7]) >> 8) + parent[7];
+  out[7] = v < -255 ? -255 : v > 255 ? 255 : v;
+  return out;
+}
+
+function scaleAlphaCxFormInto(depth: number, base: CxForm, alphaPct: number): CxForm {
+  let out = cxFormStack[depth];
+  if (!out) {
+    out = [256, 256, 256, 256, 0, 0, 0, 0];
+    cxFormStack[depth] = out;
+  }
+  out[0] = base[0];
+  out[1] = base[1];
+  out[2] = base[2];
+  out[3] = Math.round((base[3] * (alphaPct > 0 ? alphaPct : 0)) / 100);
+  out[4] = base[4];
+  out[5] = base[5];
+  out[6] = base[6];
+  out[7] = base[7];
+  return out;
+}
 
 function composeRenderMatrix(
   depth: number,
@@ -209,6 +253,8 @@ export class MovieClip implements LeafBase {
 
   // Transform state
   private rawMatrix: Matrix2D = [...IDENTITY_MATRIX];
+  private cachedMatrix: Matrix2D = [1, 0, 0, 1, 0, 0];
+  private matrixDirty = false;
   private scriptModified = false;
   private _xVal = 0;
   private _yVal = 0;
@@ -218,15 +264,27 @@ export class MovieClip implements LeafBase {
   private _alphaVal = 100;
   public _visible = true;
 
+  private cachedLocalBounds: Bounds | null = null;
+  private boundsDirty = true;
+
   public cxform: CxForm | null = null;
   public scriptCxform: CxForm | null = null;
   public clipActions: Record<string, number[]> | null = null;
+  public onBeforeRender:
+    | ((ctx: CanvasRenderingContext2D, world: Matrix2D, scale: number, alpha: number) => void)
+    | null = null;
+  public onAfterRender:
+    | ((ctx: CanvasRenderingContext2D, world: Matrix2D, scale: number, alpha: number) => void)
+    | null = null;
 
   /** Arbitrary case-insensitive ActionScript properties & functions on this MovieClip */
   public readonly props = new Map<string, any>();
 
   /** Children indexed by signed AS depth */
   public readonly childrenByDepth = new Map<number, DisplayChild>();
+
+  /** O(1) lowercase instance name index for MovieClip children */
+  private readonly childrenByName = new Map<string, MovieClip>();
 
   private sortedChildren: DisplayChild[] | null = null;
 
@@ -248,19 +306,29 @@ export class MovieClip implements LeafBase {
     if (!this.scriptModified) {
       return this.rawMatrix;
     }
-    const rad = (this._rotationVal * Math.PI) / 180;
-    const cos = Math.cos(rad);
-    const sin = Math.sin(rad);
-    const sx = this._xscaleVal / 100;
-    const sy = this._yscaleVal / 100;
-    return [
-      sx * cos,
-      sx * sin,
-      -sy * sin,
-      sy * cos,
-      this._xVal,
-      this._yVal,
-    ];
+    if (this.matrixDirty) {
+      const sx = this._xscaleVal * 0.01;
+      const sy = this._yscaleVal * 0.01;
+      const out = this.cachedMatrix;
+      if (this._rotationVal === 0) {
+        out[0] = sx;
+        out[1] = 0;
+        out[2] = 0;
+        out[3] = sy;
+      } else {
+        const rad = (this._rotationVal * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        out[0] = sx * cos;
+        out[1] = sx * sin;
+        out[2] = -sy * sin;
+        out[3] = sy * cos;
+      }
+      out[4] = this._xVal;
+      out[5] = this._yVal;
+      this.matrixDirty = false;
+    }
+    return this.cachedMatrix;
   }
 
   public set matrix(m: Matrix2D) {
@@ -285,6 +353,15 @@ export class MovieClip implements LeafBase {
       this._yscaleVal = sy * 100;
       this._rotationVal = (Math.atan2(m[1], m[0]) * 180) / Math.PI;
     }
+    this._parent?.markBoundsDirty();
+  }
+
+  public markBoundsDirty(): void {
+    let cur: MovieClip | null = this;
+    while (cur && !cur.boundsDirty) {
+      cur.boundsDirty = true;
+      cur = cur._parent;
+    }
   }
 
   // ---- Built-in Flash _properties ----
@@ -292,32 +369,48 @@ export class MovieClip implements LeafBase {
     return this._xVal;
   }
   public set _x(v: number) {
-    this._xVal = v;
-    this.scriptModified = true;
+    if (this._xVal !== v || !this.scriptModified) {
+      this._xVal = v;
+      this.scriptModified = true;
+      this.matrixDirty = true;
+      this._parent?.markBoundsDirty();
+    }
   }
 
   public get _y(): number {
     return this._yVal;
   }
   public set _y(v: number) {
-    this._yVal = v;
-    this.scriptModified = true;
+    if (this._yVal !== v || !this.scriptModified) {
+      this._yVal = v;
+      this.scriptModified = true;
+      this.matrixDirty = true;
+      this._parent?.markBoundsDirty();
+    }
   }
 
   public get _xscale(): number {
     return this._xscaleVal;
   }
   public set _xscale(v: number) {
-    this._xscaleVal = v;
-    this.scriptModified = true;
+    if (this._xscaleVal !== v || !this.scriptModified) {
+      this._xscaleVal = v;
+      this.scriptModified = true;
+      this.matrixDirty = true;
+      this._parent?.markBoundsDirty();
+    }
   }
 
   public get _yscale(): number {
     return this._yscaleVal;
   }
   public set _yscale(v: number) {
-    this._yscaleVal = v;
-    this.scriptModified = true;
+    if (this._yscaleVal !== v || !this.scriptModified) {
+      this._yscaleVal = v;
+      this.scriptModified = true;
+      this.matrixDirty = true;
+      this._parent?.markBoundsDirty();
+    }
   }
 
   public get _rotation(): number {
@@ -328,8 +421,12 @@ export class MovieClip implements LeafBase {
     let r = v % 360;
     if (r > 180) r -= 360;
     else if (r < -180) r += 360;
-    this._rotationVal = r;
-    this.scriptModified = true;
+    if (this._rotationVal !== r || !this.scriptModified) {
+      this._rotationVal = r;
+      this.scriptModified = true;
+      this.matrixDirty = true;
+      this._parent?.markBoundsDirty();
+    }
   }
 
   public get _alpha(): number {
@@ -360,7 +457,11 @@ export class MovieClip implements LeafBase {
   }
 
   public getLocalBounds(): Bounds | null {
-    return computeGroupBounds(this.childrenByDepth.values());
+    if (this.boundsDirty) {
+      this.cachedLocalBounds = computeGroupBounds(this.childrenByDepth.values());
+      this.boundsDirty = false;
+    }
+    return this.cachedLocalBounds;
   }
 
   public getWorldMatrix(): Matrix2D {
@@ -392,7 +493,7 @@ export class MovieClip implements LeafBase {
     this.rt.set(ptObj, 'y', gy);
   }
 
-  // ---- Child Lookup (case-insensitive) ----
+  // ---- Child Lookup (O(1) case-insensitive) ----
   public getChildrenInDepthOrder(): readonly DisplayChild[] {
     if (!this.sortedChildren) {
       this.sortedChildren = Array.from(this.childrenByDepth.values()).sort(
@@ -403,23 +504,60 @@ export class MovieClip implements LeafBase {
   }
 
   private setChildAtDepth(depth: number, child: DisplayChild): void {
+    const prev = this.childrenByDepth.get(depth);
+    if (prev && prev !== child && prev.kind === 'mc' && prev.name) {
+      const prevKey = prev.name.toLowerCase();
+      if (this.childrenByName.get(prevKey) === prev) {
+        this.childrenByName.delete(prevKey);
+      }
+    }
     this.childrenByDepth.set(depth, child);
+    if (child.kind === 'mc' && child.name) {
+      this.childrenByName.set(child.name.toLowerCase(), child);
+    }
     this.sortedChildren = null;
+    this.markBoundsDirty();
   }
 
   private deleteChildAtDepth(depth: number): void {
-    if (this.childrenByDepth.delete(depth)) {
+    const prev = this.childrenByDepth.get(depth);
+    if (prev) {
+      this.childrenByDepth.delete(depth);
+      if (prev.kind === 'mc' && prev.name) {
+        const key = prev.name.toLowerCase();
+        if (this.childrenByName.get(key) === prev) {
+          this.childrenByName.delete(key);
+          for (const ch of this.childrenByDepth.values()) {
+            if (ch.kind === 'mc' && ch.name && ch.name.toLowerCase() === key) {
+              this.childrenByName.set(key, ch);
+              break;
+            }
+          }
+        }
+      }
       this.sortedChildren = null;
+      this.markBoundsDirty();
+    }
+  }
+
+  private updateChildName(child: DisplayChild, newName: string): void {
+    if (!newName || child.name === newName) return;
+    if (child.kind === 'mc') {
+      if (child.name) {
+        const oldKey = child.name.toLowerCase();
+        if (this.childrenByName.get(oldKey) === child) {
+          this.childrenByName.delete(oldKey);
+        }
+      }
+      child.name = newName;
+      this.childrenByName.set(newName.toLowerCase(), child);
+    } else {
+      child.name = newName;
     }
   }
 
   public getChildByName(nameLower: string): MovieClip | undefined {
-    for (const ch of this.childrenByDepth.values()) {
-      if (ch.kind === 'mc' && ch.name.toLowerCase() === nameLower) {
-        return ch;
-      }
-    }
-    return undefined;
+    return this.childrenByName.get(nameLower);
   }
 
   // ---- Timeline Controls ----
@@ -565,9 +703,10 @@ export class MovieClip implements LeafBase {
           existing.setTimelineMatrix(spec.matrix);
         } else {
           existing.matrix = spec.matrix;
+          this.markBoundsDirty();
         }
         existing.cxform = spec.cxform;
-        if (spec.name) existing.name = spec.name;
+        if (spec.name) this.updateChildName(existing, spec.name);
         existing.clipDepth = spec.clipDepth;
       } else {
         const ch = this.rt.instantiateCharacter(
@@ -616,10 +755,13 @@ export class MovieClip implements LeafBase {
         if (move === 1 && existing && (cid === 0 || cid === existing.charId)) {
           if (mat) {
             if (existing.kind === 'mc') existing.setTimelineMatrix(mat);
-            else existing.matrix = mat;
+            else {
+              existing.matrix = mat;
+              this.markBoundsDirty();
+            }
           }
           if (cx) existing.cxform = cx;
-          if (nm) existing.name = nm;
+          if (nm) this.updateChildName(existing, nm);
           if (clipD !== 0) existing.clipDepth = clipD;
         } else if (cid > 0) {
           if (existing) this.removeChildAtDepth(d);
@@ -679,7 +821,9 @@ export class MovieClip implements LeafBase {
     }
     const dynOnEnter = this.props.get('onenterframe');
     if (typeof dynOnEnter === 'function') {
-      this.rt.queueDynamicCallback(() => dynOnEnter(this, []));
+      this.rt.queueDynamicCallback(() => {
+        if (!this.removed) dynOnEnter(this, []);
+      });
     }
 
     if (this.playing && this.timeline.totalFrames > 1) {
@@ -747,15 +891,18 @@ export class MovieClip implements LeafBase {
       target instanceof MovieClip ? target.depth : Math.floor(this.rt.num(target));
     if (newDepth === this.depth) return;
 
+    const oldDepth = this.depth;
     const other = parent.childrenByDepth.get(newDepth);
-    parent.deleteChildAtDepth(this.depth);
+    parent.childrenByDepth.delete(oldDepth);
     if (other) {
-      other.depth = this.depth;
-      parent.setChildAtDepth(this.depth, other);
+      other.depth = oldDepth;
+      parent.childrenByDepth.set(oldDepth, other);
     }
     this.depth = newDepth;
     this.timelinePlaced = false;
-    parent.setChildAtDepth(newDepth, this);
+    parent.childrenByDepth.set(newDepth, this);
+    parent.sortedChildren = null;
+    parent.markBoundsDirty();
   }
 
   public removeChildAtDepth(depth: number): void {
@@ -780,59 +927,76 @@ export class MovieClip implements LeafBase {
     parentCx: CxForm,
     assets: SwfAssets,
     parentWorld: Matrix2D = IDENTITY_MATRIX,
-    renderDepth = 0
+    renderDepth = 0,
+    state: RenderState = { scale: 1, alpha: -1 }
   ): void {
     if (!this._visible || this.removed) return;
 
-    let myCx = concatCxForm(parentCx, this.cxform);
+    const cxSlotBase = renderDepth * 3;
+    let myCx = concatCxFormInto(cxSlotBase, parentCx, this.cxform);
     if (this.scriptCxform) {
-      myCx = concatCxForm(myCx, this.scriptCxform);
+      myCx = concatCxFormInto(cxSlotBase + 1, myCx, this.scriptCxform);
     }
     if (this._alphaVal !== 100) {
-      myCx = [
-        myCx[0],
-        myCx[1],
-        myCx[2],
-        Math.round((myCx[3] * Math.max(0, this._alphaVal)) / 100),
-        myCx[4],
-        myCx[5],
-        myCx[6],
-        myCx[7],
-      ];
+      myCx = scaleAlphaCxFormInto(cxSlotBase + 2, myCx, this._alphaVal);
     }
     if (myCx[3] + myCx[7] <= 0) return;
 
-    const m = this.matrix;
-    const world = composeRenderMatrix(renderDepth, parentWorld, m);
-    ctx.save();
-    ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
-
+    const world = composeRenderMatrix(renderDepth, parentWorld, this.matrix);
+    const selfAlpha = Math.max(0, Math.min(1, (myCx[3] + myCx[7]) / 256));
     let activeClipEndDepth: number | null = null;
+    let beforeCalled = false;
 
     for (const ch of this.getChildrenInDepthOrder()) {
       if (activeClipEndDepth !== null && ch.depth > activeClipEndDepth) {
         ctx.restore();
+        state.alpha = -1;
         activeClipEndDepth = null;
       }
 
       if (ch.clipDepth !== 0) {
         // Mask layer! Only clip if mask actually has vector geometry on its current frame
         // (Remember DefineSprite_49 frame 1 is intentionally empty to mean NO CLIP!)
-        const applied = applyMaskClip(ctx, ch, assets);
-        if (applied) {
-          if (activeClipEndDepth !== null) ctx.restore();
+        const combined = buildMaskPath(ch, assets);
+        if (combined) {
+          if (activeClipEndDepth !== null) {
+            ctx.restore();
+          }
+          const s = state.scale;
+          ctx.save();
+          ctx.setTransform(
+            world[0] * s,
+            world[1] * s,
+            world[2] * s,
+            world[3] * s,
+            world[4] * s,
+            world[5] * s
+          );
+          ctx.clip(combined, 'evenodd');
+          state.alpha = -1;
           activeClipEndDepth = ch.clipDepth;
         }
         continue;
       }
 
-      renderDisplayChild(ctx, ch, myCx, assets, world, renderDepth + 1);
+      if (!beforeCalled && this.onBeforeRender) {
+        beforeCalled = true;
+        this.onBeforeRender(ctx, world, state.scale, selfAlpha);
+        state.alpha = -1;
+      }
+
+      renderDisplayChild(ctx, ch, myCx, assets, world, renderDepth + 1, state);
+    }
+
+    if (this.onAfterRender) {
+      this.onAfterRender(ctx, world, state.scale, selfAlpha);
+      state.alpha = -1;
     }
 
     if (activeClipEndDepth !== null) {
       ctx.restore();
+      state.alpha = -1;
     }
-    ctx.restore();
   }
 }
 
@@ -842,19 +1006,19 @@ function renderDisplayChild(
   parentCx: CxForm,
   assets: SwfAssets,
   parentWorld: Matrix2D,
-  renderDepth: number
+  renderDepth: number,
+  state: RenderState
 ): void {
   if (ch.kind === 'mc') {
-    ch.render(ctx, parentCx, assets, parentWorld, renderDepth);
+    ch.render(ctx, parentCx, assets, parentWorld, renderDepth, state);
     return;
   }
 
   if (ch.kind === 'shape') {
-    const img = assets.getShapeImage(ch.charId);
     const meta = assets.scene.shapes[String(ch.charId)];
-    if (!img || !meta) return;
+    if (!meta) return;
 
-    const cx = concatCxForm(parentCx, ch.cxform);
+    const cx = concatCxFormInto(renderDepth * 3, parentCx, ch.cxform);
     const alpha = Math.max(0, Math.min(1, (cx[3] + cx[7]) / 256));
     if (alpha <= 0.002) return;
 
@@ -873,31 +1037,40 @@ function renderDisplayChild(
     ) {
       return;
     }
-    const m = ch.matrix;
-    ctx.save();
-    ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
-    ctx.globalAlpha = alpha;
 
-    if (isIdentityRgbCxForm(cx)) {
-      ctx.drawImage(img, dx, dy, w, h);
-    } else {
-      const tinted = assets.getTintedShape(ch.charId, img, cx);
-      ctx.drawImage(tinted ?? img, dx, dy, w, h);
+    const s = state.scale;
+    const worldScaleX = Math.hypot(world[0], world[1]);
+    const worldScaleY = Math.hypot(world[2], world[3]);
+    const targetW = w * worldScaleX * s;
+    const targetH = h * worldScaleY * s;
+
+    const bmp = isIdentityRgbCxForm(cx)
+      ? assets.getRasterizedShape(ch.charId, targetW, targetH)
+      : assets.getTintedShape(ch.charId, targetW, targetH, cx);
+    if (!bmp) return;
+
+    ctx.setTransform(
+      world[0] * s,
+      world[1] * s,
+      world[2] * s,
+      world[3] * s,
+      world[4] * s,
+      world[5] * s
+    );
+    if (state.alpha !== alpha) {
+      ctx.globalAlpha = alpha;
+      state.alpha = alpha;
     }
-    ctx.restore();
+    ctx.drawImage(bmp, dx, dy, w, h);
     return;
   }
 
   if (ch.kind === 'button') {
-    const cx = concatCxForm(parentCx, ch.cxform);
+    const cx = concatCxFormInto(renderDepth * 3, parentCx, ch.cxform);
     const world = composeRenderMatrix(renderDepth, parentWorld, ch.matrix);
-    const m = ch.matrix;
-    ctx.save();
-    ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
     for (const sub of ch.getActiveChildren()) {
-      renderDisplayChild(ctx, sub, cx, assets, world, renderDepth + 1);
+      renderDisplayChild(ctx, sub, cx, assets, world, renderDepth + 1, state);
     }
-    ctx.restore();
     return;
   }
 
@@ -907,13 +1080,12 @@ function renderDisplayChild(
     const val = parentMc.rt.resolveVariablePath(parentMc, ch.data.varName);
     if (val === undefined || val === null || val === '') return;
 
-    const cx = concatCxForm(parentCx, ch.cxform);
+    const cx = concatCxFormInto(renderDepth * 3, parentCx, ch.cxform);
     const alpha = Math.max(0, Math.min(1, (cx[3] + cx[7]) / 256));
     if (alpha <= 0.002) return;
 
-    const m = ch.matrix;
     const [xmin, ymin, xmax] = ch.data.bounds;
-    const world = composeRenderMatrix(renderDepth, parentWorld, m);
+    const world = composeRenderMatrix(renderDepth, parentWorld, ch.matrix);
     if (
       !intersectsStage(
         world,
@@ -927,9 +1099,19 @@ function renderDisplayChild(
     ) {
       return;
     }
-    ctx.save();
-    ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
-    ctx.globalAlpha = alpha;
+    const s = state.scale;
+    ctx.setTransform(
+      world[0] * s,
+      world[1] * s,
+      world[2] * s,
+      world[3] * s,
+      world[4] * s,
+      world[5] * s
+    );
+    if (state.alpha !== alpha) {
+      ctx.globalAlpha = alpha;
+      state.alpha = alpha;
+    }
     ctx.font = `900 ${ch.data.fontHeight}px Impact, "Arial Black", sans-serif`;
     ctx.fillStyle = ch.data.color;
     ctx.strokeStyle = '#000000';
@@ -948,7 +1130,6 @@ function renderDisplayChild(
     const ty = ymin + ch.data.fontHeight * 0.88;
     ctx.strokeText(textStr, tx, ty);
     ctx.fillText(textStr, tx, ty);
-    ctx.restore();
   }
 }
 
@@ -969,14 +1150,13 @@ function collectMaskPaths(
   }
 }
 
-function applyMaskClip(
-  ctx: CanvasRenderingContext2D,
+function buildMaskPath(
   maskChild: DisplayChild,
   assets: SwfAssets
-): boolean {
+): Path2D | null {
   const parts: Array<{ path: Path2D; mat: Matrix2D }> = [];
   collectMaskPaths(maskChild, IDENTITY_MATRIX, assets, parts);
-  if (parts.length === 0) return false;
+  if (parts.length === 0) return null;
 
   const combined = new Path2D();
   for (const part of parts) {
@@ -990,9 +1170,7 @@ function applyMaskClip(
     ]);
     combined.addPath(part.path, domMat);
   }
-  ctx.save();
-  ctx.clip(combined, 'evenodd');
-  return true;
+  return combined;
 }
 
 // ---- Hit Testing for DefineButton2 ----
@@ -1024,25 +1202,26 @@ export function hitTestButtonsRecursive(
 }
 
 function transformBounds(b: Bounds, m: Matrix2D): Bounds {
-  const pts: Array<[number, number]> = [
-    [b.xmin, b.ymin],
-    [b.xmax, b.ymin],
-    [b.xmin, b.ymax],
-    [b.xmax, b.ymax],
-  ];
-  let xmin = Infinity;
-  let ymin = Infinity;
-  let xmax = -Infinity;
-  let ymax = -Infinity;
-  for (const [px, py] of pts) {
-    const tx = m[0] * px + m[2] * py + m[4];
-    const ty = m[1] * px + m[3] * py + m[5];
-    if (tx < xmin) xmin = tx;
-    if (ty < ymin) ymin = ty;
-    if (tx > xmax) xmax = tx;
-    if (ty > ymax) ymax = ty;
-  }
-  return { xmin, ymin, xmax, ymax };
+  const a = m[0];
+  const b1 = m[1];
+  const c = m[2];
+  const d = m[3];
+  const tx = m[4];
+  const ty = m[5];
+  const x1 = a * b.xmin + c * b.ymin + tx;
+  const y1 = b1 * b.xmin + d * b.ymin + ty;
+  const x2 = a * b.xmax + c * b.ymin + tx;
+  const y2 = b1 * b.xmax + d * b.ymin + ty;
+  const x3 = a * b.xmin + c * b.ymax + tx;
+  const y3 = b1 * b.xmin + d * b.ymax + ty;
+  const x4 = a * b.xmax + c * b.ymax + tx;
+  const y4 = b1 * b.xmax + d * b.ymax + ty;
+  return {
+    xmin: Math.min(x1, x2, x3, x4),
+    ymin: Math.min(y1, y2, y3, y4),
+    xmax: Math.max(x1, x2, x3, x4),
+    ymax: Math.max(y1, y2, y3, y4),
+  };
 }
 
 function computeGroupBounds(children: Iterable<DisplayChild>): Bounds | null {
