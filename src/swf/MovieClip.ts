@@ -1,0 +1,942 @@
+import { SwfAssets } from './SwfAssets';
+import type { SwfRuntime } from './SwfRuntime';
+import {
+  Bounds,
+  ButtonData,
+  concatCxForm,
+  CxForm,
+  EditTextData,
+  IDENTITY_MATRIX,
+  invertMatrix,
+  isIdentityRgbCxForm,
+  Matrix2D,
+  multiplyMatrix,
+  TimelineData,
+} from './SwfTypes';
+
+const TIMELINE_DEPTH_OFFSET = -16384;
+
+export type DisplayChild = MovieClip | ShapeLeaf | ButtonLeaf | EditTextLeaf;
+
+export interface LeafBase {
+  kind: 'mc' | 'shape' | 'button' | 'edittext';
+  charId: number;
+  depth: number;
+  clipDepth: number;
+  name: string;
+  _parent: MovieClip | null;
+  matrix: Matrix2D;
+  cxform: CxForm | null;
+  timelinePlaced: boolean;
+  getLocalBounds(): Bounds | null;
+}
+
+export class ShapeLeaf implements LeafBase {
+  public readonly kind = 'shape' as const;
+  public clipDepth = 0;
+  public name = '';
+  public timelinePlaced = true;
+
+  constructor(
+    public readonly charId: number,
+    public depth: number,
+    public _parent: MovieClip | null,
+    public matrix: Matrix2D,
+    public cxform: CxForm | null,
+    private readonly meta: [number, number, number, number]
+  ) {}
+
+  public getLocalBounds(): Bounds {
+    const [w, h, dx, dy] = this.meta;
+    return { xmin: dx, ymin: dy, xmax: dx + w, ymax: dy + h };
+  }
+}
+
+export class EditTextLeaf implements LeafBase {
+  public readonly kind = 'edittext' as const;
+  public clipDepth = 0;
+  public name = '';
+  public timelinePlaced = true;
+
+  constructor(
+    public readonly charId: number,
+    public depth: number,
+    public _parent: MovieClip | null,
+    public matrix: Matrix2D,
+    public cxform: CxForm | null,
+    public readonly data: EditTextData
+  ) {}
+
+  public getLocalBounds(): Bounds {
+    const [xmin, ymin, xmax, ymax] = this.data.bounds;
+    return { xmin, ymin, xmax, ymax };
+  }
+}
+
+export class ButtonLeaf implements LeafBase {
+  public readonly kind = 'button' as const;
+  public clipDepth = 0;
+  public name = '';
+  public timelinePlaced = true;
+  public hovered = false;
+  public pressed = false;
+  private hitChildren: DisplayChild[] = [];
+  private upChildren: DisplayChild[] = [];
+  private overChildren: DisplayChild[] = [];
+  private downChildren: DisplayChild[] = [];
+
+  constructor(
+    public readonly charId: number,
+    public depth: number,
+    public _parent: MovieClip,
+    public matrix: Matrix2D,
+    public cxform: CxForm | null,
+    public readonly data: ButtonData,
+    rt: SwfRuntime
+  ) {
+    this.upChildren = this.instantiateState(data.states.up, rt);
+    this.overChildren = this.instantiateState(data.states.over, rt);
+    this.downChildren = this.instantiateState(data.states.down, rt);
+    this.hitChildren = this.instantiateState(data.states.hit, rt);
+  }
+
+  private instantiateState(
+    records: ButtonData['states']['up'],
+    rt: SwfRuntime
+  ): DisplayChild[] {
+    const list: DisplayChild[] = [];
+    for (const [d, cid, mat, cx] of records) {
+      const ch = rt.instantiateCharacter(cid, d + TIMELINE_DEPTH_OFFSET, this._parent, '', mat, cx, 0, null, true);
+      if (ch) list.push(ch);
+    }
+    return list;
+  }
+
+  public getActiveChildren(): DisplayChild[] {
+    if (this.pressed && this.downChildren.length > 0) return this.downChildren;
+    if (this.hovered && this.overChildren.length > 0) return this.overChildren;
+    return this.upChildren;
+  }
+
+  public getHitChildren(): DisplayChild[] {
+    return this.hitChildren.length > 0 ? this.hitChildren : this.upChildren;
+  }
+
+  public stepButtonAnims(): void {
+    for (const ch of this.getActiveChildren()) {
+      if (ch.kind === 'mc') ch.advancePlayheadRecursive();
+    }
+  }
+
+  public getLocalBounds(): Bounds | null {
+    return computeGroupBounds(this.getActiveChildren());
+  }
+}
+
+interface DesiredOpSpec {
+  charId: number;
+  name: string;
+  matrix: Matrix2D;
+  cxform: CxForm | null;
+  clipDepth: number;
+  clipActions: Record<string, number[]> | null;
+}
+
+/**
+ * Authentic Flash Player 6 MovieClip supporting exact timeline stepping,
+ * case-insensitive properties, AS1 ColorTransforms, swapDepths (-16384 offset),
+ * attachMovie, localToGlobal, dynamic _width/_height, and clipDepth vector masks.
+ */
+export class MovieClip implements LeafBase {
+  public readonly kind = 'mc' as const;
+  public clipDepth = 0;
+  public timelinePlaced = true;
+
+  public currentFrame = 0;
+  public playing = true;
+  public removed = false;
+
+  // Transform state
+  private rawMatrix: Matrix2D = [...IDENTITY_MATRIX];
+  private scriptModified = false;
+  private _xVal = 0;
+  private _yVal = 0;
+  private _xscaleVal = 100;
+  private _yscaleVal = 100;
+  private _rotationVal = 0;
+  private _alphaVal = 100;
+  public _visible = true;
+
+  public cxform: CxForm | null = null;
+  public scriptCxform: CxForm | null = null;
+  public clipActions: Record<string, number[]> | null = null;
+
+  /** Arbitrary case-insensitive ActionScript properties & functions on this MovieClip */
+  public readonly props = new Map<string, any>();
+
+  /** Children indexed by signed AS depth */
+  public readonly childrenByDepth = new Map<number, DisplayChild>();
+
+  constructor(
+    public readonly charId: number,
+    public depth: number,
+    public _parent: MovieClip | null,
+    public name: string,
+    initialMatrix: Matrix2D,
+    initialCxform: CxForm | null,
+    public readonly timeline: TimelineData,
+    public readonly rt: SwfRuntime
+  ) {
+    this.setTimelineMatrix(initialMatrix);
+    this.cxform = initialCxform;
+  }
+
+  public get matrix(): Matrix2D {
+    if (!this.scriptModified) {
+      return this.rawMatrix;
+    }
+    const rad = (this._rotationVal * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const sx = this._xscaleVal / 100;
+    const sy = this._yscaleVal / 100;
+    return [
+      sx * cos,
+      sx * sin,
+      -sy * sin,
+      sy * cos,
+      this._xVal,
+      this._yVal,
+    ];
+  }
+
+  public set matrix(m: Matrix2D) {
+    this.setTimelineMatrix(m);
+  }
+
+  public setTimelineMatrix(m: Matrix2D): void {
+    if (this.scriptModified) return;
+    this.rawMatrix = m;
+    this._xVal = m[4];
+    this._yVal = m[5];
+    const det = m[0] * m[3] - m[1] * m[2];
+    const sx = Math.hypot(m[0], m[1]);
+    const sy = Math.hypot(m[2], m[3]);
+    if (det < 0) {
+      // Horizontal flip convention matching Flash IDE & f_FlipChar (_xscale *= -1)
+      this._xscaleVal = -sx * 100;
+      this._yscaleVal = sy * 100;
+      this._rotationVal = (Math.atan2(-m[1], -m[0]) * 180) / Math.PI;
+    } else {
+      this._xscaleVal = sx * 100;
+      this._yscaleVal = sy * 100;
+      this._rotationVal = (Math.atan2(m[1], m[0]) * 180) / Math.PI;
+    }
+  }
+
+  // ---- Built-in Flash _properties ----
+  public get _x(): number {
+    return this._xVal;
+  }
+  public set _x(v: number) {
+    this._xVal = v;
+    this.scriptModified = true;
+  }
+
+  public get _y(): number {
+    return this._yVal;
+  }
+  public set _y(v: number) {
+    this._yVal = v;
+    this.scriptModified = true;
+  }
+
+  public get _xscale(): number {
+    return this._xscaleVal;
+  }
+  public set _xscale(v: number) {
+    this._xscaleVal = v;
+    this.scriptModified = true;
+  }
+
+  public get _yscale(): number {
+    return this._yscaleVal;
+  }
+  public set _yscale(v: number) {
+    this._yscaleVal = v;
+    this.scriptModified = true;
+  }
+
+  public get _rotation(): number {
+    return this._rotationVal;
+  }
+  public set _rotation(v: number) {
+    // Wrap to -180..180 like Flash
+    let r = v % 360;
+    if (r > 180) r -= 360;
+    else if (r < -180) r += 360;
+    this._rotationVal = r;
+    this.scriptModified = true;
+  }
+
+  public get _alpha(): number {
+    return this._alphaVal;
+  }
+  public set _alpha(v: number) {
+    this._alphaVal = v;
+  }
+
+  public get _width(): number {
+    const b = this.getParentSpaceBounds();
+    return b ? Math.max(0, b.xmax - b.xmin) : 0;
+  }
+
+  public get _height(): number {
+    const b = this.getParentSpaceBounds();
+    return b ? Math.max(0, b.ymax - b.ymin) : 0;
+  }
+
+  public get totalFrames(): number {
+    return this.timeline.totalFrames;
+  }
+
+  public getParentSpaceBounds(): Bounds | null {
+    const local = this.getLocalBounds();
+    if (!local) return null;
+    return transformBounds(local, this.matrix);
+  }
+
+  public getLocalBounds(): Bounds | null {
+    return computeGroupBounds(this.childrenByDepth.values());
+  }
+
+  public getWorldMatrix(): Matrix2D {
+    const chain: Matrix2D[] = [];
+    let cur: MovieClip | null = this;
+    while (cur && cur._parent) {
+      chain.push(cur.matrix);
+      cur = cur._parent;
+    }
+    // Root itself may be at (0,0) or translated
+    if (cur) {
+      chain.push(cur.matrix);
+    }
+    let acc: Matrix2D = IDENTITY_MATRIX;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      acc = multiplyMatrix(acc, chain[i]);
+    }
+    return acc;
+  }
+
+  public localToGlobal(ptObj: any): void {
+    if (!ptObj) return;
+    const lx = this.rt.num(this.rt.get(ptObj, 'x'));
+    const ly = this.rt.num(this.rt.get(ptObj, 'y'));
+    const m = this.getWorldMatrix();
+    const gx = m[0] * lx + m[2] * ly + m[4];
+    const gy = m[1] * lx + m[3] * ly + m[5];
+    this.rt.set(ptObj, 'x', gx);
+    this.rt.set(ptObj, 'y', gy);
+  }
+
+  // ---- Child Lookup (case-insensitive) ----
+  public getChildByName(nameLower: string): MovieClip | undefined {
+    for (const ch of this.childrenByDepth.values()) {
+      if (ch.kind === 'mc' && ch.name.toLowerCase() === nameLower) {
+        return ch;
+      }
+    }
+    return undefined;
+  }
+
+  // ---- Timeline Controls ----
+  public play(): void {
+    this.playing = true;
+  }
+
+  public stop(): void {
+    this.playing = false;
+  }
+
+  public nextFrame(): void {
+    this.playing = false;
+    if (this.currentFrame < this.timeline.totalFrames) {
+      this.gotoFrame(this.currentFrame + 1, true);
+    }
+  }
+
+  public prevFrame(): void {
+    this.playing = false;
+    if (this.currentFrame > 1) {
+      this.gotoFrame(this.currentFrame - 1, true);
+    }
+  }
+
+  public resolveFrameTarget(target: any): number | null {
+    if (typeof target === 'number') {
+      const f = Math.floor(target);
+      return Math.max(1, Math.min(this.timeline.totalFrames, f));
+    }
+    if (typeof target === 'string') {
+      const trimmed = target.trim();
+      if (/^\d+$/.test(trimmed)) {
+        const f = parseInt(trimmed, 10);
+        return Math.max(1, Math.min(this.timeline.totalFrames, f));
+      }
+      const lbl = this.timeline.labels[trimmed.toLowerCase()];
+      if (lbl !== undefined) return lbl;
+    }
+    return null;
+  }
+
+  public gotoAndStop(target: any): void {
+    const f = this.resolveFrameTarget(target);
+    this.playing = false;
+    if (f !== null && f !== this.currentFrame) {
+      this.gotoFrame(f, true);
+    }
+  }
+
+  public gotoAndPlay(target: any): void {
+    const f = this.resolveFrameTarget(target);
+    this.playing = true;
+    if (f !== null && f !== this.currentFrame) {
+      this.gotoFrame(f, true);
+    }
+  }
+
+  /**
+   * Reconstructs exact display-list state at `targetFrame` (1..totalFrames),
+   * reusing surviving instances and instantiating new ones, then fires frame sounds & actions.
+   */
+  public gotoFrame(targetFrame: number, runScriptsAndSounds: boolean): void {
+    if (this.timeline.totalFrames === 0) {
+      this.currentFrame = 1;
+      return;
+    }
+    const clamped = Math.max(1, Math.min(this.timeline.totalFrames, targetFrame));
+    if (clamped === this.currentFrame) return;
+
+    // Fast path for single-frame forward step (standard 30Hz playback!)
+    // AVM1 order: parent frame actions are queued BEFORE newly placed children's frame-1 actions
+    // (e.g. kid frame 2 f_KidSettings sets root=true before shirt/hat f_Shirt/f_Hat read it).
+    if (clamped === this.currentFrame + 1) {
+      this.currentFrame = clamped;
+      const fdata = this.timeline.frames[clamped - 1];
+      const created = this.applySingleFrameOps(fdata);
+      if (runScriptsAndSounds) {
+        this.triggerFrameSoundsAndActions(fdata);
+      }
+      for (const childMc of created) {
+        childMc.initFirstFrame();
+      }
+      return;
+    }
+
+    // General jump (forward >1 or backward): compute exact net op table from frame 1..clamped
+    const desired = new Map<number, DesiredOpSpec>();
+    for (let f = 1; f <= clamped; f++) {
+      const fdata = this.timeline.frames[f - 1];
+      for (const op of fdata.ops) {
+        const d = op[1] + TIMELINE_DEPTH_OFFSET;
+        if (op[0] === 'r') {
+          desired.delete(d);
+        } else {
+          const [, , move, cid, nm, mat, cx, rawClipD, cActs] = op;
+          const prev = desired.get(d);
+          if (move === 1 && cid === 0 && prev) {
+            if (mat) prev.matrix = mat;
+            if (cx) prev.cxform = cx;
+            if (nm) prev.name = nm;
+            if (rawClipD > 0) prev.clipDepth = rawClipD + TIMELINE_DEPTH_OFFSET;
+            if (cActs) prev.clipActions = cActs;
+          } else if (move === 1 && cid > 0 && prev && prev.charId === cid) {
+            if (mat) prev.matrix = mat;
+            if (cx) prev.cxform = cx;
+            if (nm) prev.name = nm;
+            if (rawClipD > 0) prev.clipDepth = rawClipD + TIMELINE_DEPTH_OFFSET;
+            if (cActs) prev.clipActions = cActs;
+          } else if (cid > 0) {
+            desired.set(d, {
+              charId: cid,
+              name: nm,
+              matrix: mat ?? IDENTITY_MATRIX,
+              cxform: cx,
+              clipDepth: rawClipD > 0 ? rawClipD + TIMELINE_DEPTH_OFFSET : 0,
+              clipActions: cActs,
+            });
+          }
+        }
+      }
+    }
+
+    // Remove timeline-placed children that are no longer present or changed characterId
+    for (const [d, ch] of Array.from(this.childrenByDepth.entries())) {
+      if (!ch.timelinePlaced) continue;
+      const spec = desired.get(d);
+      if (!spec || spec.charId !== ch.charId) {
+        this.removeChildAtDepth(d);
+      }
+    }
+
+    this.currentFrame = clamped;
+
+    // Update surviving children & instantiate newly added children in ascending depth order
+    const sortedDepths = Array.from(desired.keys()).sort((a, b) => a - b);
+    const newlyCreatedMcs: MovieClip[] = [];
+    for (const d of sortedDepths) {
+      const spec = desired.get(d)!;
+      const existing = this.childrenByDepth.get(d);
+      if (existing) {
+        if (existing.kind === 'mc') {
+          existing.setTimelineMatrix(spec.matrix);
+        } else {
+          existing.matrix = spec.matrix;
+        }
+        existing.cxform = spec.cxform;
+        if (spec.name) existing.name = spec.name;
+        existing.clipDepth = spec.clipDepth;
+      } else {
+        const ch = this.rt.instantiateCharacter(
+          spec.charId,
+          d,
+          this,
+          spec.name,
+          spec.matrix,
+          spec.cxform,
+          spec.clipDepth,
+          spec.clipActions,
+          true,
+          false // defer child init until all siblings exist!
+        );
+        if (ch) {
+          this.childrenByDepth.set(d, ch);
+          if (ch.kind === 'mc') newlyCreatedMcs.push(ch);
+        }
+      }
+    }
+
+    // AVM1 order: parent frame actions first, then newly placed children's first-frame actions
+    if (runScriptsAndSounds) {
+      this.triggerFrameSoundsAndActions(this.timeline.frames[clamped - 1]);
+    }
+
+    for (const childMc of newlyCreatedMcs) {
+      childMc.initFirstFrame();
+    }
+  }
+
+  private applySingleFrameOps(fdata: TimelineData['frames'][number]): MovieClip[] {
+    const newlyCreatedMcs: MovieClip[] = [];
+    for (const op of fdata.ops) {
+      const d = op[1] + TIMELINE_DEPTH_OFFSET;
+      if (op[0] === 'r') {
+        const existing = this.childrenByDepth.get(d);
+        if (existing && existing.timelinePlaced) {
+          this.removeChildAtDepth(d);
+        }
+      } else {
+        const [, , move, cid, nm, mat, cx, rawClipD, cActs] = op;
+        const clipD = rawClipD > 0 ? rawClipD + TIMELINE_DEPTH_OFFSET : 0;
+        const existing = this.childrenByDepth.get(d);
+
+        if (move === 1 && existing && (cid === 0 || cid === existing.charId)) {
+          if (mat) {
+            if (existing.kind === 'mc') existing.setTimelineMatrix(mat);
+            else existing.matrix = mat;
+          }
+          if (cx) existing.cxform = cx;
+          if (nm) existing.name = nm;
+          if (clipD !== 0) existing.clipDepth = clipD;
+        } else if (cid > 0) {
+          if (existing) this.removeChildAtDepth(d);
+          const ch = this.rt.instantiateCharacter(
+            cid,
+            d,
+            this,
+            nm,
+            mat ?? IDENTITY_MATRIX,
+            cx,
+            clipD,
+            cActs,
+            true,
+            false
+          );
+          if (ch) {
+            this.childrenByDepth.set(d, ch);
+            if (ch.kind === 'mc') newlyCreatedMcs.push(ch);
+          }
+        }
+      }
+    }
+
+    return newlyCreatedMcs;
+  }
+
+  public initFirstFrame(): void {
+    if (this.clipActions?.load) {
+      for (const sid of this.clipActions.load) {
+        this.rt.queueAction(sid, this);
+      }
+    }
+    this.gotoFrame(1, true);
+  }
+
+  private triggerFrameSoundsAndActions(fdata: TimelineData['frames'][number]): void {
+    for (const [sndId, stopFlag, loops] of fdata.s) {
+      if (stopFlag === 1) {
+        this.rt.assets.stopSoundId(sndId);
+      } else {
+        this.rt.assets.startSoundId(sndId, loops, 85, 0);
+      }
+    }
+    for (const sid of fdata.a) {
+      this.rt.queueAction(sid, this);
+    }
+  }
+
+  public advancePlayheadRecursive(): void {
+    if (this.removed) return;
+
+    // Queue enterFrame handlers (both clipEvent(enterFrame) and dynamic mc.onEnterFrame)
+    if (this.clipActions?.enterframe) {
+      for (const sid of this.clipActions.enterframe) {
+        this.rt.queueAction(sid, this);
+      }
+    }
+    const dynOnEnter = this.props.get('onenterframe');
+    if (typeof dynOnEnter === 'function') {
+      this.rt.queueDynamicCallback(() => dynOnEnter(this, []));
+    }
+
+    if (this.playing && this.timeline.totalFrames > 1) {
+      const next = this.currentFrame >= this.timeline.totalFrames ? 1 : this.currentFrame + 1;
+      this.gotoFrame(next, true);
+    }
+
+    // Snapshot children in ascending depth order
+    const sorted = Array.from(this.childrenByDepth.entries()).sort((a, b) => a[0] - b[0]);
+    for (const [, ch] of sorted) {
+      if (ch.kind === 'mc') {
+        ch.advancePlayheadRecursive();
+      } else if (ch.kind === 'button') {
+        ch.stepButtonAnims();
+      }
+    }
+  }
+
+  // ---- Dynamic MovieClip methods (attachMovie, swapDepths, removeMovieClip) ----
+  public attachMovie(exportName: string, newName: string, depth: number): MovieClip | undefined {
+    const cid = this.rt.assets.scene.exports[String(exportName).toLowerCase()];
+    if (cid === undefined) return undefined;
+    const d = Math.floor(this.rt.num(depth));
+    if (this.childrenByDepth.has(d)) {
+      this.removeChildAtDepth(d);
+    }
+    const ch = this.rt.instantiateCharacter(
+      cid,
+      d,
+      this,
+      String(newName),
+      [...IDENTITY_MATRIX],
+      null,
+      0,
+      null,
+      false,
+      true
+    );
+    if (ch && ch.kind === 'mc') {
+      this.childrenByDepth.set(d, ch);
+      return ch;
+    }
+    return undefined;
+  }
+
+  public swapDepths(target: any): void {
+    if (!this._parent || this.removed) return;
+    const parent = this._parent;
+    const newDepth =
+      target instanceof MovieClip ? target.depth : Math.floor(this.rt.num(target));
+    if (newDepth === this.depth) return;
+
+    const other = parent.childrenByDepth.get(newDepth);
+    parent.childrenByDepth.delete(this.depth);
+    if (other) {
+      other.depth = this.depth;
+      parent.childrenByDepth.set(this.depth, other);
+    }
+    this.depth = newDepth;
+    this.timelinePlaced = false;
+    parent.childrenByDepth.set(newDepth, this);
+  }
+
+  public removeChildAtDepth(depth: number): void {
+    const ch = this.childrenByDepth.get(depth);
+    if (!ch) return;
+    this.childrenByDepth.delete(depth);
+    if (ch.kind === 'mc') {
+      ch.markRemovedRecursive();
+    }
+  }
+
+  public markRemovedRecursive(): void {
+    this.removed = true;
+    for (const ch of this.childrenByDepth.values()) {
+      if (ch.kind === 'mc') ch.markRemovedRecursive();
+    }
+  }
+
+  // ---- Canvas 2D Rendering & Vector Masking ----
+  public render(ctx: CanvasRenderingContext2D, parentCx: CxForm, assets: SwfAssets): void {
+    if (!this._visible || this.removed) return;
+
+    let myCx = concatCxForm(parentCx, this.cxform);
+    if (this.scriptCxform) {
+      myCx = concatCxForm(myCx, this.scriptCxform);
+    }
+    if (this._alphaVal !== 100) {
+      myCx = [
+        myCx[0],
+        myCx[1],
+        myCx[2],
+        Math.round((myCx[3] * Math.max(0, this._alphaVal)) / 100),
+        myCx[4],
+        myCx[5],
+        myCx[6],
+        myCx[7],
+      ];
+    }
+    if (myCx[3] + myCx[7] <= 0) return;
+
+    const m = this.matrix;
+    ctx.save();
+    ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
+
+    const sorted = Array.from(this.childrenByDepth.entries()).sort((a, b) => a[0] - b[0]);
+    let activeClipEndDepth: number | null = null;
+
+    for (const [d, ch] of sorted) {
+      if (activeClipEndDepth !== null && d > activeClipEndDepth) {
+        ctx.restore();
+        activeClipEndDepth = null;
+      }
+
+      if (ch.clipDepth !== 0) {
+        // Mask layer! Only clip if mask actually has vector geometry on its current frame
+        // (Remember DefineSprite_49 frame 1 is intentionally empty to mean NO CLIP!)
+        const applied = applyMaskClip(ctx, ch, assets);
+        if (applied) {
+          if (activeClipEndDepth !== null) ctx.restore();
+          activeClipEndDepth = ch.clipDepth;
+        }
+        continue;
+      }
+
+      renderDisplayChild(ctx, ch, myCx, assets);
+    }
+
+    if (activeClipEndDepth !== null) {
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+}
+
+function renderDisplayChild(
+  ctx: CanvasRenderingContext2D,
+  ch: DisplayChild,
+  parentCx: CxForm,
+  assets: SwfAssets
+): void {
+  if (ch.kind === 'mc') {
+    ch.render(ctx, parentCx, assets);
+    return;
+  }
+
+  if (ch.kind === 'shape') {
+    const img = assets.getShapeImage(ch.charId);
+    const meta = assets.scene.shapes[String(ch.charId)];
+    if (!img || !meta) return;
+
+    const cx = concatCxForm(parentCx, ch.cxform);
+    const alpha = Math.max(0, Math.min(1, (cx[3] + cx[7]) / 256));
+    if (alpha <= 0.002) return;
+
+    const [w, h, dx, dy] = meta;
+    const m = ch.matrix;
+    ctx.save();
+    ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
+    ctx.globalAlpha = alpha;
+
+    if (isIdentityRgbCxForm(cx)) {
+      ctx.drawImage(img, dx, dy, w, h);
+    } else {
+      const tinted = assets.getTintedShape(ch.charId, img, cx);
+      ctx.drawImage(tinted ?? img, dx, dy, w, h);
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (ch.kind === 'button') {
+    const cx = concatCxForm(parentCx, ch.cxform);
+    const m = ch.matrix;
+    ctx.save();
+    ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
+    for (const sub of ch.getActiveChildren()) {
+      renderDisplayChild(ctx, sub, cx, assets);
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (ch.kind === 'edittext') {
+    const parentMc = ch._parent;
+    if (!parentMc) return;
+    const val = parentMc.rt.resolveVariablePath(parentMc, ch.data.varName);
+    if (val === undefined || val === null || val === '') return;
+
+    const cx = concatCxForm(parentCx, ch.cxform);
+    const alpha = Math.max(0, Math.min(1, (cx[3] + cx[7]) / 256));
+    if (alpha <= 0.002) return;
+
+    const m = ch.matrix;
+    const [xmin, ymin, xmax] = ch.data.bounds;
+    ctx.save();
+    ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
+    ctx.globalAlpha = alpha;
+    ctx.font = `900 ${ch.data.fontHeight}px Impact, "Arial Black", sans-serif`;
+    ctx.fillStyle = ch.data.color;
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = Math.max(2, ch.data.fontHeight * 0.12);
+    const textStr = String(val);
+    let tx = xmin + 2;
+    if (ch.data.align === 2) {
+      ctx.textAlign = 'center';
+      tx = (xmin + xmax) * 0.5;
+    } else if (ch.data.align === 1) {
+      ctx.textAlign = 'right';
+      tx = xmax - 2;
+    } else {
+      ctx.textAlign = 'left';
+    }
+    const ty = ymin + ch.data.fontHeight * 0.88;
+    ctx.strokeText(textStr, tx, ty);
+    ctx.fillText(textStr, tx, ty);
+    ctx.restore();
+  }
+}
+
+function collectMaskPaths(
+  ch: DisplayChild,
+  accMat: Matrix2D,
+  assets: SwfAssets,
+  out: Array<{ path: Path2D; mat: Matrix2D }>
+): void {
+  const m = multiplyMatrix(accMat, ch.matrix);
+  if (ch.kind === 'shape') {
+    const p = assets.getMaskPath(ch.charId);
+    if (p) out.push({ path: p, mat: m });
+  } else if (ch.kind === 'mc') {
+    for (const sub of ch.childrenByDepth.values()) {
+      collectMaskPaths(sub, m, assets, out);
+    }
+  }
+}
+
+function applyMaskClip(
+  ctx: CanvasRenderingContext2D,
+  maskChild: DisplayChild,
+  assets: SwfAssets
+): boolean {
+  const parts: Array<{ path: Path2D; mat: Matrix2D }> = [];
+  collectMaskPaths(maskChild, IDENTITY_MATRIX, assets, parts);
+  if (parts.length === 0) return false;
+
+  const combined = new Path2D();
+  for (const part of parts) {
+    const domMat = new DOMMatrix([
+      part.mat[0],
+      part.mat[1],
+      part.mat[2],
+      part.mat[3],
+      part.mat[4],
+      part.mat[5],
+    ]);
+    combined.addPath(part.path, domMat);
+  }
+  ctx.save();
+  ctx.clip(combined, 'evenodd');
+  return true;
+}
+
+// ---- Hit Testing for DefineButton2 ----
+export function hitTestButtonsRecursive(
+  mc: MovieClip,
+  worldMat: Matrix2D,
+  stageX: number,
+  stageY: number,
+  found: ButtonLeaf[]
+): void {
+  if (!mc._visible || mc.removed) return;
+  const myWorld = multiplyMatrix(worldMat, mc.matrix);
+  const sorted = Array.from(mc.childrenByDepth.entries()).sort((a, b) => a[0] - b[0]);
+  for (const [, ch] of sorted) {
+    if (ch.clipDepth !== 0) continue;
+    if (ch.kind === 'mc') {
+      hitTestButtonsRecursive(ch, myWorld, stageX, stageY, found);
+    } else if (ch.kind === 'button') {
+      const btnWorld = multiplyMatrix(myWorld, ch.matrix);
+      const inv = invertMatrix(btnWorld);
+      if (!inv) continue;
+      const lx = inv[0] * stageX + inv[2] * stageY + inv[4];
+      const ly = inv[1] * stageX + inv[3] * stageY + inv[5];
+      const bounds = computeGroupBounds(ch.getHitChildren());
+      if (bounds && lx >= bounds.xmin && lx <= bounds.xmax && ly >= bounds.ymin && ly <= bounds.ymax) {
+        found.push(ch);
+      }
+    }
+  }
+}
+
+function transformBounds(b: Bounds, m: Matrix2D): Bounds {
+  const pts: Array<[number, number]> = [
+    [b.xmin, b.ymin],
+    [b.xmax, b.ymin],
+    [b.xmin, b.ymax],
+    [b.xmax, b.ymax],
+  ];
+  let xmin = Infinity;
+  let ymin = Infinity;
+  let xmax = -Infinity;
+  let ymax = -Infinity;
+  for (const [px, py] of pts) {
+    const tx = m[0] * px + m[2] * py + m[4];
+    const ty = m[1] * px + m[3] * py + m[5];
+    if (tx < xmin) xmin = tx;
+    if (ty < ymin) ymin = ty;
+    if (tx > xmax) xmax = tx;
+    if (ty > ymax) ymax = ty;
+  }
+  return { xmin, ymin, xmax, ymax };
+}
+
+function computeGroupBounds(children: Iterable<DisplayChild>): Bounds | null {
+  let xmin = Infinity;
+  let ymin = Infinity;
+  let xmax = -Infinity;
+  let ymax = -Infinity;
+  let any = false;
+  for (const ch of children) {
+    if (ch.clipDepth !== 0) continue;
+    const lb = ch.getLocalBounds();
+    if (!lb) continue;
+    const tb = transformBounds(lb, ch.matrix);
+    if (tb.xmin < xmin) xmin = tb.xmin;
+    if (tb.ymin < ymin) ymin = tb.ymin;
+    if (tb.xmax > xmax) xmax = tb.xmax;
+    if (tb.ymax > ymax) ymax = tb.ymax;
+    any = true;
+  }
+  return any ? { xmin, ymin, xmax, ymax } : null;
+}
