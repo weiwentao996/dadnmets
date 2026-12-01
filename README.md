@@ -2,6 +2,8 @@
 
 > 使用 TypeScript 与 HTML5 Canvas 重建 Flash 横版格斗游戏《Dad 'n Me》的原生运行体验，同时提供 Electron 桌面客户端。
 
+* **我的开源项目已链接认可 LINUX DO 社区：** [linux.do](https://linux.do/)
+
 本项目不是简单的页面复刻，也不是 WASM 版 Flash 模拟器。项目从原版 Flash 6 SWF 的反编译数据出发，重新实现显示列表、时间轴生命周期、ActionScript 运行环境、矢量渲染和音频混合，让游戏可以直接运行在现代浏览器与桌面环境中。
 
 仓库已包含预生成场景、矢量图形、编译脚本与音频资源，克隆后无需准备原版 SWF 或反编译文件即可启动。
